@@ -1,0 +1,338 @@
+"""
+Market AI — LLM layer. LongCat 2.5 is the brain of every agent.
+
+LongCat exposes an OpenAI-compatible Chat Completions API:
+    POST {LONGCAT_BASE_URL}/v1/chat/completions   (base: https://api.longcat.chat/openai)
+
+Configuration (.env):
+    LONGCAT_API_KEY          required — your key from longcat.chat/platform/api_keys
+    LONGCAT_MODEL            default "LongCat-2.5"
+    LONGCAT_MODEL_FALLBACKS  default "LongCat-2.5-Preview,LongCat-2.0"
+                             tried in order if the server rejects the model name
+    LONGCAT_BASE_URL         default "https://api.longcat.chat/openai"
+    LONGCAT_MAX_TOKENS       default/minimum 8192 per call (thinking counts against it; doubled if a reply runs out)
+    LONGCAT_TIMEOUT          default 600 seconds (minimum 300: thinking replies are slow)
+    LONGCAT_MAX_CONCURRENCY  default 8 simultaneous calls (minimum 6)
+
+Optional backup brains (used only if LongCat fails and their key is set):
+    OPENROUTER_API_KEY, DEEPSEEK_API_KEY, OPENAI_API_KEY
+
+There is no fake/offline answer generator. If no brain is reachable,
+LLMUnavailableError is raised and the API returns HTTP 503 with the reason.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
+
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger("market_ai.agents.llm")
+
+
+class LLMUnavailableError(RuntimeError):
+    """No configured LLM provider could answer."""
+
+
+@dataclass
+class _Provider:
+    name: str
+    base_url: str
+    api_key: str
+    models: List[str]
+    extra_headers: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class LLMUsage:
+    calls: int = 0
+    failures: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    last_error: Optional[str] = None
+    last_model: Optional[str] = None
+    last_latency_ms: Optional[int] = None
+    per_agent: Dict[str, int] = field(default_factory=dict)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "calls": self.calls,
+            "failures": self.failures,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "last_error": self.last_error,
+            "last_model": self.last_model,
+            "last_latency_ms": self.last_latency_ms,
+            "calls_per_agent": dict(self.per_agent),
+        }
+
+
+# Shared across every LLMClient instance so the whole firm is counted together.
+USAGE = LLMUsage()
+_SEMAPHORE: Optional[asyncio.Semaphore] = None
+_RESOLVED_MODEL: Dict[str, str] = {}
+_THINKING_SWITCH: Dict[str, bool] = {}
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _semaphore() -> asyncio.Semaphore:
+    global _SEMAPHORE
+    if _SEMAPHORE is None:
+        _SEMAPHORE = asyncio.Semaphore(max(6, int(os.getenv("LONGCAT_MAX_CONCURRENCY", "8"))))
+    return _SEMAPHORE
+
+
+def _clean(text: str) -> str:
+    return _THINK_RE.sub("", text or "").strip()
+
+
+def extract_json(text: str) -> Any:
+    """Pull the first JSON object/array out of a model reply (handles ```json fences)."""
+    t = _clean(text)
+    fence = re.search(r"```(?:json)?\s*(.*?)```", t, re.DOTALL)
+    if fence:
+        t = fence.group(1).strip()
+    try:
+        return json.loads(t)
+    except ValueError:
+        pass
+    starts = [i for i in (t.find("{"), t.find("[")) if i != -1]
+    if not starts:
+        raise ValueError("no JSON found in model output")
+    start = min(starts)
+    opener = t[start]
+    closer = "}" if opener == "{" else "]"
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(t)):
+        ch = t[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return json.loads(t[start : i + 1])
+    raise ValueError("unterminated JSON in model output")
+
+
+class LLMClient:
+    """One client, many agents. LongCat 2.5 first; optional backups after."""
+
+    default_transport: Optional[httpx.AsyncBaseTransport] = None  # tests swap in a fake server here
+
+    def __init__(self, provider: Optional[str] = None, model: Optional[str] = None,
+                 transport: Optional[httpx.AsyncBaseTransport] = None):
+        self.preferred = (provider or os.getenv("DEFAULT_LLM_PROVIDER", "longcat")).lower()
+        self._transport = transport
+        self.providers = self._build_providers(model)
+
+    # ── configuration ────────────────────────────────────────────────────
+    @staticmethod
+    def _split(v: str) -> List[str]:
+        return [x.strip() for x in (v or "").split(",") if x.strip()]
+
+    def _build_providers(self, model_override: Optional[str]) -> List[_Provider]:
+        providers: List[_Provider] = []
+        lc_key = os.getenv("LONGCAT_API_KEY", "").strip()
+        if lc_key:
+            primary = model_override or os.getenv("LONGCAT_MODEL", "LongCat-2.5")
+            models = [primary] + [m for m in self._split(
+                os.getenv("LONGCAT_MODEL_FALLBACKS", "LongCat-2.5-Preview,LongCat-2.0")) if m != primary]
+            providers.append(_Provider(
+                "longcat",
+                os.getenv("LONGCAT_BASE_URL", "https://api.longcat.chat/openai").rstrip("/"),
+                lc_key,
+                models,
+            ))
+        if os.getenv("OPENROUTER_API_KEY"):
+            providers.append(_Provider(
+                "openrouter", "https://openrouter.ai/api", os.environ["OPENROUTER_API_KEY"],
+                [os.getenv("OPENROUTER_MODEL", "meituan/longcat-flash-chat")],
+                {"HTTP-Referer": "https://marketai.local", "X-Title": "Market AI Trader Pro"},
+            ))
+        if os.getenv("DEEPSEEK_API_KEY"):
+            providers.append(_Provider("deepseek", "https://api.deepseek.com", os.environ["DEEPSEEK_API_KEY"],
+                                       [os.getenv("DEEPSEEK_MODEL", "deepseek-chat")]))
+        if os.getenv("OPENAI_API_KEY"):
+            providers.append(_Provider("openai", "https://api.openai.com", os.environ["OPENAI_API_KEY"],
+                                       [os.getenv("OPENAI_MODEL", "gpt-4o-mini")]))
+        providers.sort(key=lambda p: 0 if p.name == self.preferred else 1)
+        return providers
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.providers)
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "brain": "LongCat 2.5" if any(p.name == "longcat" for p in self.providers) else None,
+            "configured": self.configured,
+            "providers": [
+                {"name": p.name, "base_url": p.base_url, "models": p.models,
+                 "resolved_model": _RESOLVED_MODEL.get(p.name)}
+                for p in self.providers
+            ],
+            "usage": USAGE.as_dict(),
+        }
+
+    # ── public API ───────────────────────────────────────────────────────
+    async def generate(self, system_prompt: str, user_prompt: str, temperature: float = 0.4,
+                       max_tokens: Optional[int] = None, agent: str = "unknown",
+                       messages: Optional[List[Dict[str, str]]] = None, deep: bool = True) -> str:
+        """Return the model's text answer. Raises LLMUnavailableError if no brain answers."""
+        if not self.providers:
+            raise LLMUnavailableError(
+                "No LLM brain configured. Put LONGCAT_API_KEY=<your key> in the .env file "
+                "at the project root and restart the API."
+            )
+        msgs = [{"role": "system", "content": system_prompt}]
+        msgs += messages or []
+        msgs.append({"role": "user", "content": user_prompt})
+        # LongCat 2.5 thinks before it answers and the thinking counts against max_tokens,
+        # so never go below 8192 or the answer gets cut off (finish_reason=length, empty content).
+        max_tokens = max(max_tokens or 0, int(os.getenv("LONGCAT_MAX_TOKENS", "8192")), 8192)
+        errors: List[str] = []
+        for p in self.providers:
+            try:
+                text = await self._call(p, msgs, temperature, max_tokens, agent, deep)
+                if not text:
+                    # Usually the reply ran out of tokens (long answer or long thinking): retry with more room.
+                    bigger = min(max_tokens * 2, 16384)
+                    logger.info("%s: empty reply from %s, retrying with max_tokens=%s", agent, p.name, bigger)
+                    text = await self._call(p, msgs, temperature, bigger, agent, deep)
+                if text:
+                    return text
+                errors.append(f"{p.name}: empty reply (answer did not fit in {max_tokens * 2} tokens)")
+            except LLMUnavailableError as exc:
+                errors.append(f"{p.name}: {exc}")
+                logger.warning("LLM provider %s failed for %s: %s", p.name, agent, exc)
+        USAGE.failures += 1
+        USAGE.last_error = " | ".join(errors)[-500:]
+        raise LLMUnavailableError("All LLM providers failed — " + "; ".join(errors))
+
+    async def generate_json(self, system_prompt: str, user_prompt: str, schema_hint: str,
+                            temperature: float = 0.3, max_tokens: Optional[int] = None,
+                            agent: str = "unknown", deep: bool = True) -> Dict[str, Any]:
+        """Ask for a JSON object; validate it parses; one repair retry if it doesn't."""
+        sys = (
+            f"{system_prompt}\n\nRespond with ONE valid JSON object only — no prose, no markdown fences. "
+            f"Schema:\n{schema_hint}"
+        )
+        raw = await self.generate(sys, user_prompt, temperature, max_tokens, agent, deep=deep)
+        try:
+            data = extract_json(raw)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+        repair = await self.generate(
+            "You convert text into strictly valid JSON. Output only the JSON object.",
+            f"Schema:\n{schema_hint}\n\nText to convert:\n{raw[:6000]}",
+            0.0, max_tokens, agent + ":json-repair", deep=False,
+        )
+        data = extract_json(repair)
+        if not isinstance(data, dict):
+            raise LLMUnavailableError(f"{agent}: model did not return a JSON object")
+        return data
+
+    # ── transport ────────────────────────────────────────────────────────
+    async def _call(self, p: _Provider, messages, temperature, max_tokens, agent, deep: bool = True) -> str:
+        url = f"{p.base_url}/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {p.api_key}", "Content-Type": "application/json", **p.extra_headers}
+        # Thinking replies can take several minutes; a short timeout just causes endless retries.
+        timeout = max(300.0, float(os.getenv("LONGCAT_TIMEOUT", "600")))
+        models = [_RESOLVED_MODEL[p.name]] if p.name in _RESOLVED_MODEL else p.models
+        last_err = "no attempt"
+        async with _semaphore():
+            transport = self._transport or LLMClient.default_transport
+            async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+                for model in models:
+                    payload = {"model": model, "messages": messages,
+                               "temperature": temperature, "max_tokens": max_tokens, "stream": False}
+                    # Fast mode: ask LongCat to skip its long hidden reasoning for routine agent steps.
+                    # If the server doesn't accept the switch we drop it and remember (see 400 handling).
+                    fast = (not deep) and p.name == "longcat" and _THINKING_SWITCH.get(p.name, True) \
+                        and os.getenv("LONGCAT_FAST_MODE", "on").lower() != "off"
+                    if fast:
+                        payload["thinking"] = {"type": "disabled"}
+                    for attempt in range(4):
+                        t0 = time.monotonic()
+                        try:
+                            resp = await client.post(url, headers=headers, json=payload)
+                        except httpx.HTTPError as exc:
+                            last_err = f"network error ({type(exc).__name__}): {exc}"
+                            logger.warning("%s: %s call failed (attempt %s): %s", agent, p.name, attempt + 1, last_err)
+                            if isinstance(exc, httpx.TimeoutException) and attempt >= 1:
+                                break  # two timeouts in a row: give up instead of waiting forever
+                            await asyncio.sleep(min(2 ** attempt, 8))
+                            continue
+                        if resp.status_code == 200:
+                            try:
+                                data = resp.json()
+                                msg = data["choices"][0]["message"]
+                            except (ValueError, KeyError, IndexError) as exc:
+                                last_err = f"bad response shape: {exc}"
+                                break
+                            content = msg.get("content") or ""
+                            if isinstance(content, list):  # some servers return content parts
+                                content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+                            text = _clean(content)
+                            if not text:
+                                logger.warning(
+                                    "%s: empty content from %s:%s (finish_reason=%s, reasoning_chars=%s, usage=%s)",
+                                    agent, p.name, model, data["choices"][0].get("finish_reason"),
+                                    len(msg.get("reasoning_content") or ""), data.get("usage"))
+                            usage = data.get("usage") or {}
+                            USAGE.calls += 1
+                            USAGE.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                            USAGE.completion_tokens += int(usage.get("completion_tokens") or 0)
+                            USAGE.last_model = f"{p.name}:{model}"
+                            USAGE.last_latency_ms = int((time.monotonic() - t0) * 1000)
+                            USAGE.per_agent[agent] = USAGE.per_agent.get(agent, 0) + 1
+                            logger.info("%s: %s:%s answered in %.1fs (%s tokens, reasoning %s, fast=%s)", agent, p.name, model,
+                                        time.monotonic() - t0, usage.get("completion_tokens"),
+                                        (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), fast)
+                            _RESOLVED_MODEL[p.name] = model
+                            return text
+                        body = resp.text[:300]
+                        if resp.status_code in (401, 403):
+                            raise LLMUnavailableError(f"{p.name} rejected the API key (HTTP {resp.status_code}): {body}")
+                        if resp.status_code == 402:
+                            raise LLMUnavailableError(f"{p.name} account has no token quota left (HTTP 402)")
+                        if resp.status_code in (429, 500, 502, 503, 504):
+                            retry_after = resp.headers.get("retry-after")
+                            wait = float(retry_after) if retry_after and retry_after.replace(".", "").isdigit() \
+                                else min(2 ** (attempt + 1), 20)
+                            last_err = f"HTTP {resp.status_code}: {body}"
+                            await asyncio.sleep(wait)
+                            continue
+                        if resp.status_code == 400 and fast and "thinking" in body.lower():
+                            _THINKING_SWITCH[p.name] = False  # server rejects the switch: never send it again
+                            payload.pop("thinking", None)
+                            fast = False
+                            logger.info("%s does not accept the thinking switch; using default mode", p.name)
+                            continue
+                        # 400/404: most likely the model name — try the next one
+                        last_err = f"HTTP {resp.status_code} for model {model}: {body}"
+                        break
+        raise LLMUnavailableError(last_err)
