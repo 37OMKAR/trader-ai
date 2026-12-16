@@ -32,6 +32,7 @@ from apps.api.app.api.endpoints.brain import router as brain_router
 from apps.api.app.api.endpoints.sentinel import router as sentinel_router, sentinel
 from apps.api.app.api.endpoints.hermes import router as hermes_router
 from apps.api.app.api.endpoints.backtest_agency import router as backtest_agency_router
+from apps.api.app.api.endpoints.multibagger import router as multibagger_router
 from agents.llm_provider import LLMUnavailableError
 from packages.market_data.errors import MarketDataUnavailable
 from packages.market_data.factory import get_market_provider
@@ -178,6 +179,7 @@ app.include_router(brain_router, prefix=settings.API_V1_STR)
 app.include_router(sentinel_router, prefix=settings.API_V1_STR)
 app.include_router(hermes_router, prefix=settings.API_V1_STR)
 app.include_router(backtest_agency_router, prefix=settings.API_V1_STR)
+app.include_router(multibagger_router, prefix=settings.API_V1_STR)
 
 
 @app.get("/")

@@ -24,6 +24,7 @@ import {
   Radar,
   ClipboardCheck,
   Bot,
+  Rocket,
 } from "lucide-react";
 
 interface SidebarProps {
@@ -49,6 +50,7 @@ export function Sidebar({ activeTab, setActiveTab }: SidebarProps) {
       items: [
         { id: "predictions", label: "AI Predictions", icon: Cpu },
         { id: "sentinel", label: "Hermes Sentinel (24/7)", icon: Radar },
+        { id: "multibagger", label: "Multibagger Agency (10 agents)", icon: Rocket },
         { id: "backtestagency", label: "Backtest Agency (audit)", icon: ClipboardCheck },
         { id: "brain", label: "Hermes Chief Agent (chat)", icon: BrainCircuit },
         { id: "agentactivity", label: "Hermes Agent Hub", icon: Users },

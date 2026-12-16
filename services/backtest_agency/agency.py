@@ -294,11 +294,54 @@ class BacktestAgency:
             "ml_predictions": await self.score_predictions(),
             "trades": trades,
             "paper_fund": await self._paper_fund(),
+            "multibagger_picks": await self._multibagger(bench),
         }
         report["auditor_opinion"] = await self._opinion(report)
         report["markdown"] = self._markdown(report)
         self._save(report)
         return report
+
+    async def _multibagger(self, bench: List[Any]) -> Dict[str, Any]:
+        """Grade every Multibagger Agency pick: price change since the pick (from the next session's open)
+        vs NIFTY over the same period, grouped by verdict, plus each lens's hit rate on its YES calls."""
+        try:
+            from agents.multibagger.agency import load_picks
+            picks = load_picks()
+        except Exception as exc:  # noqa: BLE001
+            return {"unavailable": str(exc)}
+        rows, lens = [], {}
+        for pk in picks:
+            bars = await self._history(pk["symbol"])
+            t0 = _ist(pk["picked_at"])
+            after = [b for b in bars if _bar_date(b) > t0.date()]
+            if not after:
+                rows.append({**pk, "status": "PENDING"})
+                continue
+            entry, last = after[0].open, after[-1].close
+            ret = (last / entry - 1) * 100
+            bw = [b for b in bench if _bar_date(b) >= _bar_date(after[0])]
+            bp = [b for b in bench if _bar_date(b) < _bar_date(after[0])]
+            nifty = (bw[-1].close / bp[-1].close - 1) * 100 if bw and bp else None
+            days = (_bar_date(after[-1]) - _bar_date(after[0])).days
+            rows.append({**pk, "status": "TRACKING", "entry_next_open": round(entry, 2), "last": round(last, 2),
+                         "multiple_so_far": round(last / entry, 2), "return_pct": round(ret, 1), "days": days,
+                         "nifty_pct": round(nifty, 1) if nifty is not None else None,
+                         "alpha_pct": round(ret - nifty, 1) if nifty is not None else None})
+            for agent, v in (pk.get("views") or {}).items():
+                if v in ("YES", "STRONG_YES") and days >= 30:
+                    s_ = lens.setdefault(agent, [0, 0])
+                    s_[1] += 1
+                    s_[0] += int(ret - (nifty or 0) > 0)
+        groups = {}
+        for verdict in ("STARTER_POSITION", "WATCHLIST", "AVOID"):
+            g = [r for r in rows if r.get("verdict") == verdict and r["status"] == "TRACKING"]
+            if g:
+                groups[verdict] = {"picks": len(g), "avg_return_pct": round(sum(r["return_pct"] for r in g) / len(g), 1),
+                                   "beat_nifty_pct": round(sum((r.get("alpha_pct") or 0) > 0 for r in g) / len(g) * 100, 1),
+                                   "best": max(g, key=lambda r: r["return_pct"])["symbol"]}
+        return {"picks": rows, "by_verdict": groups,
+                "lens_yes_beat_nifty": {a: {"graded": n, "hit_rate_pct": round(h / n * 100, 1)} for a, (h, n) in lens.items()},
+                "note": "Multibagger theses need 3-10 years. Early numbers show direction only; AVOID picks act as the control group."}
 
     async def _paper_fund(self) -> Dict[str, Any]:
         """The autonomous paper fund's actual book, marked to live prices (sanity check vs the simulation)."""
@@ -322,7 +365,9 @@ class BacktestAgency:
 
     async def _opinion(self, report: Dict[str, Any]) -> str:
         data = {k: report[k] for k in ("method", "counts", "metrics", "agent_scorecard", "ml_predictions", "paper_fund")}
-        if report["counts"]["graded"] == 0 and not any(
+        mb = report.get("multibagger_picks") or {}
+        data["multibagger"] = {k: mb.get(k) for k in ("by_verdict", "lens_yes_beat_nifty")}
+        if report["counts"]["graded"] == 0 and not (report.get("multibagger_picks") or {}).get("by_verdict") and not any(
                 (s.get("5d") or {}).get("graded") for s in report["agent_scorecard"].values()):
             return ("Not enough history yet: no call has a completed trading session after it. "
                     "The agency will grade calls automatically as sessions complete.")
@@ -372,6 +417,12 @@ class BacktestAgency:
                       f"Value ₹{pf['total_portfolio_value']:,} from ₹{pf['initial_capital']:,} ({pf['total_pnl_pct']}%) · "
                       f"realized ₹{pf['realized_pnl']:,} · unrealized ₹{pf['unrealized_pnl']:,} · orders {pf['orders']} · "
                       f"closed {pf['closed_trades']} (win {v(pf['closed_win_rate_pct'])}%) · open {pf['open_positions_count']}"]
+        mb = r.get("multibagger_picks") or {}
+        if mb.get("picks"):
+            lines += ["", "## Multibagger Agency picks", "| Picked | Symbol | Verdict | Exp. multiple | Return % | vs NIFTY % | Days |",
+                      "|---|---|---|---|---|---|---|"]
+            lines += [f"| {x['picked_at'][:10]} | {x['symbol']} | {x['verdict']} | {x['expected_multiple']}x | "
+                      f"{v(x.get('return_pct'))} | {v(x.get('alpha_pct'))} | {v(x.get('days'))} |" for x in mb["picks"]]
         lines += ["", "## Chief Auditor's opinion", r["auditor_opinion"], "", "## Method",
                   *[f"- {k}: {val}" for k, val in r["method"].items()], "",
                   "## Every call", "| Called | Symbol | Action | PM | Status | Fill | Exit | Net % | Alpha % |", "|---|---|---|---|---|---|---|---|---|"]

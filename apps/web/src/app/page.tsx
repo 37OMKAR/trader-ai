@@ -28,6 +28,7 @@ import { CompanyBrainView } from "@/components/CompanyBrainView";
 import { SentinelView } from "@/components/SentinelView";
 import { BacktestAgencyView } from "@/components/BacktestAgencyView";
 import { AutopilotView } from "@/components/AutopilotView";
+import { MultibaggerView } from "@/components/MultibaggerView";
 import { MarketAPI } from "@/lib/api";
 import {
   MarketStatusResponse,
@@ -220,6 +221,7 @@ export default function Home() {
           {activeTab === "sentinel" && <SentinelView />}
           {activeTab === "backtestagency" && <BacktestAgencyView />}
           {activeTab === "autopilot" && <AutopilotView />}
+          {activeTab === "multibagger" && <MultibaggerView />}
 
           {/* TAB: Hermes Supervisor Agent Hub */}
           {activeTab === "agentactivity" && <AgentActivityView />}

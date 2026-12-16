@@ -106,6 +106,32 @@ Talk to Hermes in plain English: *"Compare HDFCBANK and ICICIBANK for a 1-month 
 
 A separate agency that grades every call the firm ever made **against prices after the call**. It reports win rate, net return after costs, **alpha vs NIFTY 50**, profit factor, R-multiple, drawdown, Sharpe, confidence calibration, and **a hit-rate scorecard for every agent**. A skeptical Chief Auditor (a separate LongCat persona that never sees the firm's reasoning) writes the opinion. **Download report (.md)** saves the full report. More in [section 7](#7-the-independent-backtest-agency).
 
+### 2.4b Multibagger Discovery Agency — hunting the next 10-baggers, honestly
+A separate agency for **long-term, high-growth bets** (3–10 years):
+1. **Screener (code, live data)** scores ~90 growth mid/small caps (EMS, defence, rail, power, cables, capital markets, IT, consumption, healthcare, chemicals) on revenue and earnings growth, ROE, debt, market cap and momentum. You can also give it your own list.
+2. The top candidates (1–5) go to **10 analysts**, each applying a different investing school's published principles:
+
+| # | Agent | Lens |
+|---|---|---|
+| 1 | Moat & Owner-Earnings | Warren Buffett's published principles |
+| 2 | Quality Compounder | Charlie Munger / Philip Fisher |
+| 3 | Ten-Bagger Hunter | Peter Lynch (PEG, story, room to grow) |
+| 4 | India Multibagger Specialist | Approach described by Rakesh Jhunjhunwala / Radhakishan Damani |
+| 5 | First-Principles Disruption | Elon Musk's first-principles thinking |
+| 6 | Disruptive Innovation | S-curves, Wright's law (ARK-style research) |
+| 7 | Forensic Accountant | Red flags: cash flow, pledging, dilution, related parties |
+| 8 | Growth Momentum | William O'Neil CAN SLIM, Druckenmiller |
+| 9 | Sector Cycle & Macro | Early / mid / late cycle, policy |
+| 10 | Devil's Advocate | Pre-mortem: how this loses 80–100% |
+
+The analysts apply each school's published ideas; they don't claim to speak for any real person.
+
+3. A **Chief Multibagger Strategist** weighs all 10 and returns: STARTER POSITION / WATCHLIST / AVOID, an **outcome probability table** (lose >70% · lose 0–70% · 1–3x · 3–10x · 10–100x · 100x+), an expected multiple, a maximum position size (≤5% of risk capital), milestones and sell-if (kill) criteria.
+4. **Honesty guard (code):** probabilities are normalised and capped at historical base rates (100x+ ≤ 1%, 10x+ ≤ 15%; `MULTIBAGGER_CAP_100X_PCT`, `MULTIBAGGER_CAP_10X_PCT`), and the expected multiple is recomputed from the capped odds.
+5. Every pick is saved (`artifacts/multibagger/picks.json`) and the **Backtest Agency tracks each one** from the next session's open: multiple so far, return vs NIFTY, by verdict (AVOID picks act as the control group) and per-analyst YES hit rate.
+
+A deep-dive costs about **120k tokens per candidate**; the budget guard applies.
+
 ### 2.5 Hermes Sentinel — the always-on settings
 <img src="docs/screenshots/sentinel.png" width="100%"/>
 
@@ -515,6 +541,7 @@ Base URL `http://127.0.0.1:8000/api/v1`. Interactive docs are at **http://127.0.
 | GET/POST | `/telegram/status` · `/telegram/test-ping` · `/telegram/broadcast-alert` | Telegram |
 | POST | `/voice/synthesize-briefing` · `/voice/generate-avatar` | Spoken briefing and avatar video |
 | GET | `/skills` · `/skills/{id}` | Hermes skills matrix |
+| POST 🔒 | `/multibagger/scan` · GET `/multibagger/runs/{id}` · `/multibagger/latest` · `/multibagger/picks` · `/multibagger/universe` | Multibagger Discovery Agency |
 | GET | `/healthz` (no prefix) | Health, data provider, LLM usage |
 </details>
 

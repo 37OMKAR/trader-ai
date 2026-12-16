@@ -57,6 +57,17 @@ def _answer(system: str, user: str) -> dict:
     if "Corporate Research" in s:
         return {"executive_findings": ["f1"], "management_and_guidance": [], "identified_risk_factors": ["r1"],
                 "research_grade": "HOLD", "synthesis": "Note."}
+    if "Chief Multibagger Strategist" in s:
+        return {"verdict": "STARTER_POSITION", "conviction": 0.4, "horizon_years": 7,
+                "outcome_probabilities_pct": {"loss_over_70pct": 20, "loss_0_to_70pct": 20, "gain_1x_to_3x": 25,
+                                              "gain_3x_to_10x": 15, "gain_10x_to_100x": 15, "gain_over_100x": 5},
+                "expected_multiple": 9, "max_position_pct_of_risk_capital": 2, "thesis": "Long runway.",
+                "agreement": "Growth is real.", "disagreement": "Valuation.", "milestones_to_watch": ["margins"],
+                "kill_criteria": ["promoter pledging rises"], "honest_note": "Most such bets fail."}
+    if "potential multibaggers" in s:
+        return {"verdict": "YES", "multibagger_score": 64, "thesis": "Strong growth runway.",
+                "why_it_could_multiply": ["capacity expansion"], "what_must_go_right": ["execution"],
+                "risks": ["valuation"], "kill_signals": ["margin collapse"]}
     if "Strategy" in s or "quant strategy engineer" in s:
         return {"strategy_id": "RSI_DIP", "name": "RSI dip", "description": "Buy RSI dips", "timeframe": "1D",
                 "entry_rules": {"logical_operator": "AND", "conditions": [{"feature": "rsi_14", "operator": "<", "threshold": 35}]},

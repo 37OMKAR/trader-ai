@@ -209,6 +209,7 @@ list_tasks() / cancel_task(job_id)
 memory_write(target, text, mode)               target: memory|user ; mode: append|replace (files are small, keep them curated)
 skill_manage(op, name, description, body)      op: create|update|delete|view|list — save HOW you solved a recurring task
 session_search(query)                          recall past conversations
+multibagger_report()                           latest Multibagger Agency picks (10-lens analysis, honest odds)
 backtest_report(run_new)                       independent agency's audit of every firm call (hit rates, alpha, per-agent scorecard)
 delegate_task(tasks)                           tasks: [{"goal": str, "context": str}] up to 5, run in parallel by isolated subagents
 """
@@ -399,6 +400,14 @@ Never invent numbers: get them from tools. Paper orders only (simulated money)."
         if name == "skill_manage":
             return self.store.skill_manage(str(a.get("op", "list")), str(a.get("name", "")),
                                            str(a.get("description", "")), str(a.get("body", "")))
+        if name == "multibagger_report":
+            from agents.multibagger.agency import latest_run
+            r = latest_run()
+            if not r:
+                return {"note": "No multibagger scan yet. The owner can start one on the Multibagger Agency page."}
+            return {"finished_at": r["finished_at"], "picks": [{"symbol": p["symbol"], **{k: p["decision"][k] for k in (
+                "verdict", "expected_multiple", "outcome_probabilities_pct", "thesis", "kill_criteria", "honest_note")}}
+                for p in r["picks"]], "screen_top10": r["screen"][:10]}
         if name == "backtest_report":
             from services.backtest_agency.agency import BacktestAgency, latest_report
             r = await BacktestAgency(llm=self.llm).run() if a.get("run_new") or not latest_report() else latest_report()

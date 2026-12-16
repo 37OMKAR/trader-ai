@@ -133,3 +133,18 @@ def test_backtest_agency_endpoints(client):
     assert "paper_fund" in r.json()
     name = client.get("/api/v1/backtest-agency/reports").json()[0]
     assert client.get(f"/api/v1/backtest-agency/reports/{name}").text.startswith("# Independent Backtest Report")
+
+
+def test_api_scan(client):
+    import time
+    r = client.post("/api/v1/multibagger/scan", json={"symbols": ["TCS", "INFY"], "top_n": 1})
+    assert r.status_code == 200, r.text
+    rid = r.json()["run_id"]
+    for _ in range(100):
+        st = client.get(f"/api/v1/multibagger/runs/{rid}").json()
+        if st["status"] != "RUNNING":
+            break
+        time.sleep(0.1)
+    assert st["status"] == "DONE", st
+    assert client.get("/api/v1/multibagger/latest").status_code == 200
+    assert len(client.get("/api/v1/multibagger/universe").json()["lenses"]) == 10
