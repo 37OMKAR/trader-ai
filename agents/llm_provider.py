@@ -137,6 +137,15 @@ def extract_json(text: str) -> Any:
     raise ValueError("unterminated JSON in model output")
 
 
+def _budget_check() -> None:
+    from agents import token_budget
+    try:
+        token_budget.check()
+    except token_budget.BudgetExhausted as exc:
+        USAGE.last_error = str(exc)
+        raise LLMUnavailableError(str(exc)) from exc
+
+
 class LLMClient:
     """One client, many agents. LongCat 2.5 first; optional backups after."""
 
@@ -208,12 +217,7 @@ class LLMClient:
                 "No LLM brain configured. Put LONGCAT_API_KEY=<your key> in the .env file "
                 "at the project root and restart the API."
             )
-        from agents import token_budget
-        try:
-            token_budget.check()
-        except token_budget.BudgetExhausted as exc:
-            USAGE.last_error = str(exc)
-            raise LLMUnavailableError(str(exc)) from exc
+        _budget_check()
         msgs = [{"role": "system", "content": system_prompt}]
         msgs += messages or []
         msgs.append({"role": "user", "content": user_prompt})
@@ -231,12 +235,16 @@ class LLMClient:
                     nudge = msgs[:-1] + [{"role": "user", "content": msgs[-1]["content"] + BRIEF_NUDGE}]
                     logger.info("%s: empty reply from %s, retrying with max_tokens=%s and a brevity nudge",
                                 agent, p.name, bigger)
+                    _budget_check()
                     text = await self._call(p, nudge, temperature, bigger, agent, deep)
                 if not text and p.name == "longcat":
                     # Retry 2: answer without the thinking phase.
                     logger.info("%s: still empty, retrying %s with thinking disabled", agent, p.name)
+                    _budget_check()
                     text = await self._call(p, nudge, temperature, bigger, agent, deep=False)
                 if text:
+                    if p is not self.providers[0]:
+                        logger.warning("%s: answered by BACKUP provider %s (primary failed: %s)", agent, p.name, errors)
                     return text
                 errors.append(f"{p.name}: empty reply (answer did not fit in {max_tokens * 2} tokens)")
             except LLMUnavailableError as exc:
@@ -291,6 +299,8 @@ class LLMClient:
                         and os.getenv("LONGCAT_FAST_MODE", "on").lower() != "off"
                     if fast:
                         payload["thinking"] = {"type": "disabled"}
+                    model_rejected = False
+                    model_was_missing = model != p.models[0]  # we only reach a later model after a "not found"
                     for attempt in range(4):
                         t0 = time.monotonic()
                         try:
@@ -319,6 +329,13 @@ class LLMClient:
                                     agent, p.name, model, data["choices"][0].get("finish_reason"),
                                     len(msg.get("reasoning_content") or ""), data.get("usage"))
                             usage = data.get("usage") or {}
+                            if not usage.get("total_tokens") and not usage.get("prompt_tokens"):
+                                # never leave spend uncounted: estimate ~3.5 chars per token and say so
+                                chars = sum(len(m_.get("content") or "") for m_ in messages) + len(content or "") \
+                                    + len(msg.get("reasoning_content") or "")
+                                usage = {"prompt_tokens": 0, "completion_tokens": int(chars / 3.5),
+                                         "total_tokens": int(chars / 3.5), "estimated": True}
+                                logger.warning("%s: %s returned no usage; estimated %s tokens", agent, p.name, usage["total_tokens"])
                             USAGE.calls += 1
                             USAGE.prompt_tokens += int(usage.get("prompt_tokens") or 0)
                             USAGE.completion_tokens += int(usage.get("completion_tokens") or 0)
@@ -332,7 +349,11 @@ class LLMClient:
                             logger.info("%s: %s:%s answered in %.1fs (%s tokens, reasoning %s, fast=%s)", agent, p.name, model,
                                         time.monotonic() - t0, usage.get("completion_tokens"),
                                         (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), fast)
-                            _RESOLVED_MODEL[p.name] = model
+                            if model != p.models[0]:
+                                logger.warning("%s: answered by fallback model %s:%s (primary %s was rejected)",
+                                               agent, p.name, model, p.models[0])
+                            if model == p.models[0] or model_was_missing:
+                                _RESOLVED_MODEL[p.name] = model  # pin only a real "model not found" fallback
                             return text
                         body = resp.text[:300]
                         if resp.status_code in (401, 403):
@@ -343,6 +364,7 @@ class LLMClient:
                             retry_after = resp.headers.get("retry-after")
                             wait = float(retry_after) if retry_after and retry_after.replace(".", "").isdigit() \
                                 else min(2 ** (attempt + 1), 20)
+                            wait = min(wait, 30.0)  # never park a concurrency slot for minutes
                             last_err = f"HTTP {resp.status_code}: {body}"
                             await asyncio.sleep(wait)
                             continue
@@ -352,7 +374,18 @@ class LLMClient:
                             fast = False
                             logger.info("%s does not accept the thinking switch; using default mode", p.name)
                             continue
-                        # 400/404: most likely the model name — try the next one
                         last_err = f"HTTP {resp.status_code} for model {model}: {body}"
-                        break
+                        # Only a 404, or a 400 that names the model, means "wrong model": try the next one.
+                        # Anything else (e.g. context too long) is a real error, not a reason to downgrade.
+                        bl = body.lower()
+                        model_missing = resp.status_code == 404 or (resp.status_code == 400 and any(
+                            k in bl for k in ("model_not_found", "does not exist", "invalid model", "unknown model",
+                                              "model not found", "unsupported model")))
+                        if model_missing:
+                            model_rejected = True
+                            logger.warning("%s: %s rejected model %s; trying the next configured model", agent, p.name, model)
+                            break
+                        raise LLMUnavailableError(last_err)
+                    if not model_rejected:
+                        break  # rate-limit / timeouts / server errors: do NOT silently fall back to a weaker model
         raise LLMUnavailableError(last_err)

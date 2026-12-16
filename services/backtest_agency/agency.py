@@ -76,11 +76,16 @@ _DIRECTION = {
 }
 
 
+_RUNNING = {"on": False}  # one audit at a time (Sentinel and the API share this)
+
+
 class BacktestAgency:
     def __init__(self, llm: Optional[LLMClient] = None):
         self.llm = llm or LLMClient()
         self.provider = get_market_provider()
         self._bars: Dict[str, List[Any]] = {}
+        self._since: Dict[str, List[Any]] = {}
+        self.data_errors: Dict[str, str] = {}
 
     async def _history(self, symbol: str) -> List[Any]:
         if symbol not in self._bars:
@@ -88,8 +93,20 @@ class BacktestAgency:
                 self._bars[symbol] = await self.provider.get_history(symbol, "1D", limit=500)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("no history for %s: %s", symbol, exc)
+                self.data_errors[symbol] = str(exc)[:200]
                 self._bars[symbol] = []
         return self._bars[symbol]
+
+    async def _history_since(self, symbol: str, start: datetime) -> Optional[List[Any]]:
+        """Full daily history from a start date (multi-year picks). None = data failure (not 'no bars yet')."""
+        key = f"{symbol}|{start.date()}"
+        if key not in self._since:
+            try:
+                self._since[key] = await self.provider.get_history(symbol, "1D", start_date=start, limit=100_000)
+            except Exception as exc:  # noqa: BLE001
+                self.data_errors[symbol] = str(exc)[:200]
+                self._since[key] = None
+        return self._since[key]
 
     # ── entry rule (no look-ahead) ───────────────────────────────────────
     @staticmethod
@@ -228,9 +245,19 @@ class BacktestAgency:
 
     # ── full audit ───────────────────────────────────────────────────────
     async def run(self) -> Dict[str, Any]:
+        if _RUNNING["on"]:
+            raise RuntimeError("An audit is already running")
+        _RUNNING["on"] = True
+        try:
+            return await self._run()
+        finally:
+            _RUNNING["on"] = False
+
+    async def _run(self) -> Dict[str, Any]:
         started = datetime.now(IST_TIMEZONE)
-        calls = [c for c in get_firm_memory().decisions(limit=10_000) if c.get("entry_price") and c.get("recorded_at")]
-        calls = [c for c in calls if c.get("data_mode", "LIVE") == "LIVE" or os.getenv("DATA_PROVIDER") == "simulated"]
+        calls = [c for c in get_firm_memory().all_decisions() if c.get("entry_price") and c.get("recorded_at")]
+        unknown_mode = [c for c in calls if not c.get("data_mode")]
+        calls = [c for c in calls if c.get("data_mode") == "LIVE" or (os.getenv("DATA_PROVIDER") == "simulated" and c.get("data_mode"))]
         bench = await self._history("NIFTY 50")
         bars_by_sym = {s: await self._history(s) for s in {c["symbol"] for c in calls}}
         trades = [self.simulate(c, bars_by_sym[c["symbol"]], bench) for c in calls]
@@ -285,7 +312,7 @@ class BacktestAgency:
             "method": {"horizon_sessions": HORIZON_DAYS, "round_trip_cost_pct": COST_PCT, "hold_band_pct": HOLD_BAND_PCT,
                        "fills": "next-session open for calls outside market hours; stop assumed before target on the same bar; gaps fill at open",
                        "look_ahead": "only bars dated after the call are used", "data": self.provider.provider_name},
-            "counts": {"calls_recorded": len(calls), "directional": len(directional), "graded": len(graded),
+            "counts": {"excluded_no_data_provenance": len(unknown_mode), "calls_recorded": len(calls), "directional": len(directional), "graded": len(graded),
                        "open": sum(t["status"] == "OPEN" for t in directional),
                        "pending": sum(t["status"] == "PENDING" for t in trades),
                        "hold": sum(t["action"] == "HOLD" for t in trades)},
@@ -302,46 +329,92 @@ class BacktestAgency:
         return report
 
     async def _multibagger(self, bench: List[Any]) -> Dict[str, Any]:
-        """Grade every Multibagger Agency pick: price change since the pick (from the next session's open)
-        vs NIFTY over the same period, grouped by verdict, plus each lens's hit rate on its YES calls."""
+        """Grade every Multibagger Agency pick from the next session's open after the pick:
+        multiple so far and return vs NIFTY over the SAME sessions (open to the stock's last close).
+        Picks whose data vanished (delisted / suspended) are graded at the last known price, or as a total loss
+        if there was none, instead of staying 'pending' (no survivorship bias). Each symbol counts once per verdict."""
         try:
             from agents.multibagger.agency import load_picks
             picks = load_picks()
         except Exception as exc:  # noqa: BLE001
             return {"unavailable": str(exc)}
+        now = datetime.now(IST_TIMEZONE)
         rows, lens = [], {}
         for pk in picks:
-            bars = await self._history(pk["symbol"])
             t0 = _ist(pk["picked_at"])
-            after = [b for b in bars if _bar_date(b) > t0.date()]
+            bars = await self._history_since(pk["symbol"], t0 - timedelta(days=7))
+            nb_all = await self._history_since("NIFTY 50", t0 - timedelta(days=7))
+            age_days = (now - t0).days
+            after = [b for b in (bars or []) if _bar_date(b) > t0.date()]
             if not after:
-                rows.append({**pk, "status": "PENDING"})
+                if age_days <= 7:
+                    rows.append({**pk, "status": "PENDING", "note": "no session completed since the pick"})
+                elif bars is None and age_days <= 30:
+                    rows.append({**pk, "status": "DATA_UNAVAILABLE", "note": self.data_errors.get(pk["symbol"], "")})
+                elif bars is None:
+                    # Yahoo dropped the ticker (typical after delisting): count it as a total loss, never ignore it
+                    rows.append({**pk, "status": "NO_TRADING_ASSUMED_LOSS", "return_pct": -100.0,
+                                 "note": f"no data for {age_days} days after the pick (likely delisted): graded as -100%"})
+                else:
+                    before = [b for b in bars if _bar_date(b) <= t0.date()]
+                    last = before[-1].close if before else None
+                    rows.append({**pk, "status": "NO_TRADING_ASSUMED_LOSS",
+                                 "return_pct": round((last / pk["price_at_pick"] - 1) * 100, 1) if last else -100.0,
+                                 "note": "no trading after the pick (suspended/delisted): graded at last known price or -100%"})
+                continue
+            gap = (_bar_date(after[0]) - t0.date()).days
+            if gap > 7:
+                rows.append({**pk, "status": "DATA_GAP", "note": f"first bar {gap} days after the pick"})
                 continue
             entry, last = after[0].open, after[-1].close
             ret = (last / entry - 1) * 100
-            bw = [b for b in bench if _bar_date(b) >= _bar_date(after[0])]
-            bp = [b for b in bench if _bar_date(b) < _bar_date(after[0])]
-            nifty = (bw[-1].close / bp[-1].close - 1) * 100 if bw and bp else None
+            nb = [b for b in (nb_all or []) if _bar_date(after[0]) <= _bar_date(b) <= _bar_date(after[-1])]
+            nifty = (nb[-1].close / nb[0].open - 1) * 100 if nb else None
             days = (_bar_date(after[-1]) - _bar_date(after[0])).days
-            rows.append({**pk, "status": "TRACKING", "entry_next_open": round(entry, 2), "last": round(last, 2),
-                         "multiple_so_far": round(last / entry, 2), "return_pct": round(ret, 1), "days": days,
-                         "nifty_pct": round(nifty, 1) if nifty is not None else None,
+            stale = (now.date() - _bar_date(after[-1])).days > 10
+            rows.append({**pk, "status": "STOPPED_TRADING" if stale else "TRACKING", "entry_next_open": round(entry, 2),
+                         "last": round(last, 2), "multiple_so_far": round(last / entry, 2), "return_pct": round(ret, 1),
+                         "days": days, "nifty_pct": round(nifty, 1) if nifty is not None else None,
                          "alpha_pct": round(ret - nifty, 1) if nifty is not None else None})
-            for agent, v in (pk.get("views") or {}).items():
-                if v in ("YES", "STRONG_YES") and days >= 30:
+        # one row per (symbol, verdict): the first pick
+        first: Dict[Any, Dict[str, Any]] = {}
+        for r in rows:
+            first.setdefault((r["symbol"], r.get("verdict")), r)
+        # assumed losses are compared with NIFTY from the pick date to today, so they count against hit rates
+        nifty_all = await self._history_since("NIFTY 50", now - timedelta(days=4000)) if any(
+            r["status"] == "NO_TRADING_ASSUMED_LOSS" for r in first.values()) else None
+        for r in first.values():
+            if r["status"] == "NO_TRADING_ASSUMED_LOSS" and nifty_all:
+                d0 = _ist(r["picked_at"]).date()
+                nb = [b for b in nifty_all if _bar_date(b) > d0]
+                if nb:
+                    r["nifty_pct"] = round((nb[-1].close / nb[0].open - 1) * 100, 1)
+                    r["alpha_pct"] = round(r["return_pct"] - r["nifty_pct"], 1)
+                    r["days"] = (now.date() - d0).days
+        graded = [r for r in first.values() if r["status"] in ("TRACKING", "STOPPED_TRADING", "NO_TRADING_ASSUMED_LOSS")]
+        for r in graded:
+            if r.get("alpha_pct") is None or (r.get("days") or 0) < 30:
+                continue
+            for agent, v in (r.get("views") or {}).items():
+                if v in ("YES", "STRONG_YES"):
                     s_ = lens.setdefault(agent, [0, 0])
                     s_[1] += 1
-                    s_[0] += int(ret - (nifty or 0) > 0)
+                    s_[0] += int(r["alpha_pct"] > 0)
         groups = {}
         for verdict in ("STARTER_POSITION", "WATCHLIST", "AVOID"):
-            g = [r for r in rows if r.get("verdict") == verdict and r["status"] == "TRACKING"]
+            g = [r for r in graded if r.get("verdict") == verdict]
             if g:
-                groups[verdict] = {"picks": len(g), "avg_return_pct": round(sum(r["return_pct"] for r in g) / len(g), 1),
-                                   "beat_nifty_pct": round(sum((r.get("alpha_pct") or 0) > 0 for r in g) / len(g) * 100, 1),
+                with_b = [r for r in g if r.get("alpha_pct") is not None]
+                groups[verdict] = {"stocks": len(g), "avg_return_pct": round(sum(r["return_pct"] for r in g) / len(g), 1),
+                                   "beat_nifty_pct": round(sum(r["alpha_pct"] > 0 for r in with_b) / len(with_b) * 100, 1) if with_b else None,
+                                   "assumed_losses": sum(r["status"] == "NO_TRADING_ASSUMED_LOSS" for r in g),
+                                   "data_unavailable": sum(1 for r in first.values() if r.get("verdict") == verdict
+                                                           and r["status"] in ("DATA_UNAVAILABLE", "DATA_GAP")),
                                    "best": max(g, key=lambda r: r["return_pct"])["symbol"]}
         return {"picks": rows, "by_verdict": groups,
                 "lens_yes_beat_nifty": {a: {"graded": n, "hit_rate_pct": round(h / n * 100, 1)} for a, (h, n) in lens.items()},
-                "note": "Multibagger theses need 3-10 years. Early numbers show direction only; AVOID picks act as the control group."}
+                "note": "Multibagger theses need 3-10 years; early numbers show direction only. AVOID picks are the control group. "
+                        "Each stock counts once per verdict; delisted/suspended picks are graded as losses, not dropped."}
 
     async def _paper_fund(self) -> Dict[str, Any]:
         """The autonomous paper fund's actual book, marked to live prices (sanity check vs the simulation)."""
@@ -352,12 +425,13 @@ class BacktestAgency:
             for s in acc.positions:
                 try:
                     quotes[s] = (await self.provider.get_quote(s)).last_price
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001 — flagged below as a stale price, not hidden
+                    logger.warning("paper fund: no live price for %s: %s", s, exc)
             p = acc.get_portfolio_summary(quotes)
             sells = [t for t in acc.trade_history if t.get("action") == "SELL" and t.get("pnl") is not None]
             return {k: p[k] for k in ("initial_capital", "total_portfolio_value", "realized_pnl", "unrealized_pnl",
-                                       "total_pnl_pct", "open_positions_count", "total_fees_paid")} | {
+                                       "total_pnl_pct", "open_positions_count", "total_fees_paid",
+                                       "stale_price_symbols", "valuation_complete")} | {
                 "orders": len(acc.trade_history), "closed_trades": len(sells),
                 "closed_win_rate_pct": round(sum(t["pnl"] > 0 for t in sells) / len(sells) * 100, 1) if sells else None}
         except Exception as exc:  # noqa: BLE001
@@ -374,8 +448,8 @@ class BacktestAgency:
         try:
             return await self.llm.generate(AUDITOR_PROMPT, "DATA (JSON):\n" + json.dumps(data, default=str)[:20000],
                                            temperature=0.2, agent="Backtest Chief Auditor", deep=True)
-        except LLMUnavailableError as exc:
-            return f"(Auditor narrative unavailable: {exc}. All numbers above are computed independently of the LLM.)"
+        except Exception as exc:  # noqa: BLE001 — the numbers stand without the narrative
+            return f"(Auditor narrative unavailable: {type(exc).__name__}: {exc}. All numbers above are computed independently of the LLM.)"
 
     @staticmethod
     def _markdown(r: Dict[str, Any]) -> str:
@@ -413,7 +487,8 @@ class BacktestAgency:
             lines += [f"- confidence {k}: {x['win_rate_pct']}% wins over {x['trades']} trades" for k, x in m["calibration"].items()]
         pf = r.get("paper_fund") or {}
         if "unavailable" not in pf and pf:
-            lines += ["", "## Autonomous paper fund (actual book)",
+            lines += ["", "## Autonomous paper fund (actual book)" + (
+                "" if pf.get("valuation_complete", True) else f" — ⚠ valued at cost (no live price): {', '.join(pf['stale_price_symbols'])}"),
                       f"Value ₹{pf['total_portfolio_value']:,} from ₹{pf['initial_capital']:,} ({pf['total_pnl_pct']}%) · "
                       f"realized ₹{pf['realized_pnl']:,} · unrealized ₹{pf['unrealized_pnl']:,} · orders {pf['orders']} · "
                       f"closed {pf['closed_trades']} (win {v(pf['closed_win_rate_pct'])}%) · open {pf['open_positions_count']}"]
@@ -421,7 +496,8 @@ class BacktestAgency:
         if mb.get("picks"):
             lines += ["", "## Multibagger Agency picks", "| Picked | Symbol | Verdict | Exp. multiple | Return % | vs NIFTY % | Days |",
                       "|---|---|---|---|---|---|---|"]
-            lines += [f"| {x['picked_at'][:10]} | {x['symbol']} | {x['verdict']} | {x['expected_multiple']}x | "
+            lines += [f"| {x['picked_at'][:10]} | {x['symbol']} | {x['verdict']} | {v(x.get('expected_multiple'))}"
+                      f"{'x' if x.get('expected_multiple') is not None else ''} | "
                       f"{v(x.get('return_pct'))} | {v(x.get('alpha_pct'))} | {v(x.get('days'))} |" for x in mb["picks"]]
         lines += ["", "## Chief Auditor's opinion", r["auditor_opinion"], "", "## Method",
                   *[f"- {k}: {val}" for k, val in r["method"].items()], "",
@@ -436,10 +512,16 @@ class BacktestAgency:
     @staticmethod
     def _save(report: Dict[str, Any]) -> None:
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(IST_TIMEZONE).strftime("%Y%m%d_%H%M")
-        (REPORT_DIR / f"backtest_report_{stamp}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
-        (REPORT_DIR / f"backtest_report_{stamp}.md").write_text(report["markdown"], encoding="utf-8")
-        (REPORT_DIR / "latest.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+        stamp = datetime.now(IST_TIMEZONE).strftime("%Y%m%d_%H%M%S")
+
+        def atomic(path: Path, text: str) -> None:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            tmp.replace(path)
+        body = json.dumps(report, indent=2, default=str)
+        atomic(REPORT_DIR / f"backtest_report_{stamp}.json", body)
+        atomic(REPORT_DIR / f"backtest_report_{stamp}.md", report["markdown"])
+        atomic(REPORT_DIR / "latest.json", body)
 
 
 def latest_report() -> Optional[Dict[str, Any]]:

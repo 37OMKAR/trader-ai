@@ -47,7 +47,7 @@ async def _execute(run_id: str, symbol: str, research: bool, execute_paper: bool
         run["finished_at"] = datetime.now(IST_TIMEZONE).isoformat()
 
 
-@router.post("/runs/{symbol}")
+@router.post("/runs/{symbol}", dependencies=[Depends(require_api_key)])
 async def start_run(symbol: str, research: bool = Query(True), execute_paper: bool = Query(False),
                     user: str = Depends(caller_id), _auth: None = Depends(require_api_key)):
     """Start a committee run in the background and return its id immediately."""
@@ -77,7 +77,7 @@ async def list_runs():
     return [{k: r[k] for k in ("run_id", "symbol", "status", "started_at")} for r in reversed(list(_RUNS.values()))]
 
 
-@router.get("/deliberations/{symbol}")
+@router.get("/deliberations/{symbol}", dependencies=[Depends(require_api_key)])
 async def get_agent_deliberations(
     symbol: str,
     research: bool = Query(True, description="Add live web search results (needs TAVILY_API_KEY or TINYFISH_API_KEY)"),

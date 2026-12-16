@@ -61,7 +61,7 @@ class Sentinel:
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
                 self.config.update(saved.get("config", {}))
-                for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "runs"):
+                for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs"):
                     if k in saved.get("state", {}):
                         self.state[k] = saved["state"][k]
             except (ValueError, OSError):
@@ -70,8 +70,10 @@ class Sentinel:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": self.config,
-                "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "runs")}}
-        self.path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+                "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs")}}
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        tmp.replace(self.path)
 
     # ── control ──────────────────────────────────────────────────────────
     def start_background(self) -> None:
@@ -95,9 +97,15 @@ class Sentinel:
             if k == "watchlist":
                 v = [s.strip().upper() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:10]
             if k == "interval_minutes":
-                v = max(15, min(int(v), 24 * 60))
+                try:
+                    v = max(15, min(int(v), 24 * 60))
+                except (TypeError, ValueError):
+                    raise ValueError("interval_minutes must be a whole number")
             if k == "max_holding_days":
-                v = max(1, min(int(v), 120))
+                try:
+                    v = max(1, min(int(v), 120))
+                except (TypeError, ValueError):
+                    raise ValueError("max_holding_days must be a whole number")
             self.config[k] = v
         self._save()
         self._wake.set()
@@ -242,9 +250,23 @@ class Sentinel:
         for sym, pos in list(acc.positions.items()):
             try:
                 px = (await get_market_provider().get_quote(sym)).last_price
-            except Exception:  # noqa: BLE001
+                self.state.setdefault("quote_misses", {}).pop(sym, None)
+            except Exception as exc:  # noqa: BLE001 — never skip a stop check silently
+                misses = self.state.setdefault("quote_misses", {})
+                misses[sym] = misses.get(sym, 0) + 1
+                if misses[sym] in (1, 5) or misses[sym] % 30 == 0:
+                    await self._log({"agent": "Autopilot", "stage": "exit", "kind": "error", "symbol": sym,
+                                     "message": f"Could not get a live price for {sym} ({str(exc)[:120]}): stop/target "
+                                                f"NOT checked ({misses[sym]} misses in a row)"})
+                    if misses[sym] >= 5 and self.config["telegram_alerts"]:
+                        try:
+                            from services.notification_connectors.telegram_connector import TelegramConnector
+                            await TelegramConnector().send_message(f"⚠️ Autopilot cannot price {sym}: stop-loss not being checked")
+                        except Exception as t_exc:  # noqa: BLE001
+                            logger.warning("telegram alert failed: %s", t_exc)
                 continue
-            held_days = (now - datetime.fromisoformat(pos["entry_time"])).days if pos.get("entry_time") else 0
+            since = pos.get("last_added_time") or pos.get("entry_time")
+            held_days = (now - datetime.fromisoformat(since)).days if since else 0
             why = None
             if pos.get("stop_loss") and px <= pos["stop_loss"]:
                 why = f"stop-loss hit (LTP {px} ≤ stop {pos['stop_loss']})"
@@ -270,11 +292,14 @@ class Sentinel:
         """After the close (16:15 IST) on trading days, the independent Backtest Agency grades every call."""
         if not self.config.get("daily_backtest_audit", True):
             return
-        if now.weekday() >= 5 or now.time() < datetime.strptime("16:15", "%H:%M").time():
-            return
+        if not self.calendar.is_trading_day(now.date()) or now.time() < datetime.strptime("16:15", "%H:%M").time():
+            return  # NSE holidays included
         if (self.state.get("last_audit_at") or "")[:10] == now.date().isoformat():
             return
-        self.state["last_audit_at"] = now.isoformat()
+        last_try = self.state.get("last_audit_attempt")
+        if last_try and now - datetime.fromisoformat(last_try) < timedelta(hours=1):
+            return  # a failed audit is retried after an hour, not every minute
+        self.state["last_audit_attempt"] = now.isoformat()
         self._save()
         await self._log({"agent": "Backtest Agency", "stage": "audit", "kind": "thinking",
                          "message": "Independent audit of all firm calls started…"})
@@ -285,6 +310,8 @@ class Sentinel:
             msg = (f"Audit done: {r['counts']['graded']} graded calls, win rate {a.get('win_rate_pct')}%, "
                    f"avg net {a.get('avg_net_return_pct')}%, alpha vs NIFTY {a.get('avg_alpha_vs_nifty_pct')}%.")
             await self._log({"agent": "Backtest Agency", "stage": "audit", "message": msg})
+            self.state["last_audit_at"] = now.isoformat()  # only marked done when it succeeded
+            self._save()
             if self.config["telegram_alerts"]:
                 from services.notification_connectors.telegram_connector import TelegramConnector
                 await TelegramConnector().send_message("📊 Independent Backtest Agency\n" + msg + "\n\n" + r["auditor_opinion"][:2500])

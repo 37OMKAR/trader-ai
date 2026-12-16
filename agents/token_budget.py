@@ -11,6 +11,7 @@ When a limit is reached, LLM calls stop with a clear message instead of silently
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from datetime import datetime
@@ -38,28 +39,93 @@ def _today() -> str:
     return datetime.now(IST_TIMEZONE).date().isoformat()
 
 
-def _load() -> Dict[str, Any]:
-    p = _path()
-    if p.exists():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            pass
+def _paused_marker() -> Path:
+    return _path().with_suffix(".PAUSED")
+
+
+def _empty() -> Dict[str, Any]:
     return {"total": 0, "calls": 0, "by_day": {}, "by_agent": {}, "committees": 0, "committee_tokens": 0}
+
+
+def _load() -> Dict[str, Any]:
+    """Fails CLOSED: an unreadable ledger is moved aside and spending stops until a person checks it."""
+    p = _path()
+    if not p.exists():
+        return _empty()
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        bad = p.with_suffix(f".corrupt-{datetime.now(IST_TIMEZONE):%Y%m%d%H%M%S}.json")
+        try:
+            p.replace(bad)
+        except OSError:
+            pass
+        _paused_marker().write_text(f"Ledger unreadable ({exc}); moved to {bad.name}. Delete this file to resume.",
+                                    encoding="utf-8")
+        raise BudgetExhausted(f"Token ledger was unreadable ({exc}); moved to {bad.name}. Spending is paused: "
+                              f"restore it or delete it to start a new count.") from exc
+
+
+class _FileLock:
+    """Cross-process lock (API, CLI and the Hermes MCP server share one ledger)."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a+")
+        if os.name == "nt":
+            import msvcrt
+            while True:
+                try:
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    continue
+        else:
+            import fcntl
+            fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.f.close()
 
 
 def _save(d: Dict[str, Any]) -> None:
     p = _path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    tmp = p.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
     tmp.replace(p)
 
 
 def record(agent: str, tokens: int) -> None:
+    """Never lets a bookkeeping error lose an answer that was already paid for (logs loudly instead)."""
+    try:
+        _record(agent, tokens)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("market_ai.token_budget").error("could not record %s tokens for %s: %s", tokens, agent, exc)
+
+
+def _record(agent: str, tokens: int) -> None:
     if tokens <= 0:
         return
-    with _LOCK:
+    if _paused_marker().exists():  # never rebuild a ledger from zero while a person is checking the old one
+        with open(_path().with_suffix(".while_paused.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"agent": agent, "tokens": tokens, "at": datetime.now(IST_TIMEZONE).isoformat()}) + "\n")
+        return
+    with _LOCK, _FileLock(_path().with_suffix(".lock")):
         d = _load()
         d["total"] += tokens
         d["calls"] += 1
@@ -73,7 +139,7 @@ def record(agent: str, tokens: int) -> None:
 
 def record_committee(tokens: int) -> None:
     """Called once per finished committee run, so the portal can estimate the cost of a run."""
-    with _LOCK:
+    with _LOCK, _FileLock(_path().with_suffix(".lock")):
         d = _load()
         d["committees"] = d.get("committees", 0) + 1
         d["committee_tokens"] = d.get("committee_tokens", 0) + max(0, tokens)
@@ -82,7 +148,10 @@ def record_committee(tokens: int) -> None:
 
 def check() -> None:
     """Raise if the budget or today's cap is used up. Called before every LongCat request."""
-    d = _load()
+    if _paused_marker().exists():
+        raise BudgetExhausted("Token spending is PAUSED: " + _paused_marker().read_text(encoding="utf-8")[:300])
+    with _LOCK, _FileLock(_path().with_suffix(".lock")):
+        d = _load()
     if d["total"] >= budget():
         raise BudgetExhausted(f"LongCat token budget used up ({d['total']:,} of {budget():,}). "
                               "Raise LONGCAT_TOKEN_BUDGET in .env after topping up.")
@@ -94,7 +163,14 @@ def check() -> None:
 
 
 def status() -> Dict[str, Any]:
-    d = _load()
+    try:
+        if _paused_marker().exists():
+            raise BudgetExhausted("PAUSED: " + _paused_marker().read_text(encoding="utf-8")[:300])
+        with _LOCK, _FileLock(_path().with_suffix(".lock")):
+            d = _load()
+    except BudgetExhausted as exc:
+        return {"error": str(exc), "budget": budget(), "used": None, "remaining": None, "today": None,
+                "daily_limit": daily_limit(), "by_agent": {}, "by_day": {}}
     days = d["by_day"]
     recent = list(days.values())[-7:]
     avg_day = sum(recent) / len(recent) if recent else 0

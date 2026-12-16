@@ -48,6 +48,19 @@ class _HermesWriter(BaseAgent):
             "team concluded, where they disagreed, the final decision and the safeguards. Plain, direct English.")
 
 
+async def _all(*aws):
+    """Like asyncio.gather, but if one agent fails the others are cancelled (no tokens spent on a dead run)."""
+    tasks = [asyncio.ensure_future(a) for a in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 class HermesSupervisorBrain:
     """Chief executive of the firm. Every agent shares one LongCat client and one memory."""
 
@@ -125,7 +138,7 @@ class HermesSupervisorBrain:
 
         await emit("0. Data room", "Hermes", f"Collecting live data for {symbol.upper()} (price, 1y candles, fundamentals, news, macro, flows)…", kind="thinking")
         calls0, tok0 = USAGE.calls, USAGE.prompt_tokens + USAGE.completion_tokens
-        room, regime = await asyncio.gather(dr.build(symbol), self._market_regime())
+        room, regime = await _all(dr.build(symbol), self._market_regime())
         sym = room["symbol"]
         quote = room["quote"]
         price = float(quote["last_price"])
@@ -145,7 +158,7 @@ class HermesSupervisorBrain:
 
         # 1. Analysts (parallel)
         st1 = "1. Analysts"
-        fund, tech, sent, macro = await asyncio.gather(
+        fund, tech, sent, macro = await _all(
             run(st1, self.fundamentals_agent.name, self.fundamentals_agent.analyze(sym, room),
                 lambda r: f"{r.get('rating')} — {r.get('summary')}"),
             run(st1, self.technical_agent.name, self.technical_agent.analyze(sym, room),
@@ -161,12 +174,12 @@ class HermesSupervisorBrain:
         # 2. Debate
         st2 = "2. Bull vs Bear debate"
         bull_say = lambda r: f"[{r.get('conviction')}] {r.get('thesis')}" + (f" Rebuttal: {r['rebuttal']}" if r.get("rebuttal") else "")
-        bull, bear = await asyncio.gather(
+        bull, bear = await _all(
             run(st2, self.bullish_researcher.name, self.bullish_researcher.argue(sym, reports, last_price=price), bull_say),
             run(st2, self.bearish_researcher.name, self.bearish_researcher.argue(sym, reports, last_price=price), bull_say),
         )
         for _ in range(self.debate_rounds - 1):
-            bull, bear = await asyncio.gather(
+            bull, bear = await _all(
                 run(st2, self.bullish_researcher.name, self.bullish_researcher.argue(sym, reports, opponent=bear, last_price=price), bull_say),
                 run(st2, self.bearish_researcher.name, self.bearish_researcher.argue(sym, reports, opponent=bull, last_price=price), bull_say),
             )
@@ -184,7 +197,7 @@ class HermesSupervisorBrain:
             ctx = {"technicals": tech.get("indicators"), "macro": macro.get("summary"), "sentiment": sent.get("summary")}
             st4 = "4. Risk committee"
             say = lambda r: f"Size {r.get('recommended_allocation_pct')}% — {r.get('argument')}"
-            agg, cons = await asyncio.gather(
+            agg, cons = await _all(
                 run(st4, self.aggressive_debator.name, self.aggressive_debator.argue(sym, trade, regime_name, ctx), say),
                 run(st4, self.conservative_debator.name, self.conservative_debator.argue(sym, trade, regime_name, ctx), say),
             )
@@ -192,7 +205,9 @@ class HermesSupervisorBrain:
                                     self.neutral_arbiter.arbitrate(sym, trade, agg, cons, india_vix=vix, win_prob=trade.get("confidence")),
                                     lambda r: f"Approved size {r.get('approved_allocation_pct')}% (half-Kelly engine "
                                               f"{(r.get('kelly_engine') or {}).get('kelly_allocation_pct')}%) — {r.get('consensus_summary')}")
-            alloc = min(trade["suggested_allocation_pct"], arbitration["approved_allocation_pct"])
+            ta = trade.get("suggested_allocation_pct")
+            # if the trader gave no size, the risk committee's size stands (as the guardrail note says)
+            alloc = arbitration["approved_allocation_pct"] if ta is None else min(ta, arbitration["approved_allocation_pct"])
         else:
             agg = cons = {"argument": "No trade proposed (HOLD)."}
             arbitration = await self.neutral_arbiter.arbitrate(sym, trade, agg, cons, india_vix=vix)

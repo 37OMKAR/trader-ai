@@ -48,8 +48,20 @@ def apply_guardrails(proposal: Dict[str, Any], last_price: float, atr: Optional[
         notes.append(f"entry {proposal.get('entry_price')} too far from live price ₹{last_price}; set to live price")
         entry = last_price
     proposal["entry_price"] = round(entry, 2)
-    proposal["suggested_allocation_pct"] = round(clamp(proposal.get("suggested_allocation_pct"), 0, MAX_ALLOC, 5.0), 2)
-    proposal["confidence"] = round(clamp(proposal.get("confidence"), 0.05, 0.95, 0.5), 2)
+    try:
+        conf = float(proposal.get("confidence"))
+    except (TypeError, ValueError):
+        conf = None
+    if conf is None and action in ("BUY", "SELL"):
+        # confidence drives Kelly sizing: never invent it
+        notes.append("trader gave no usable confidence -> HOLD (no trade without a stated confidence)")
+        action = proposal["action"] = "HOLD"
+    proposal["confidence"] = round(max(0.05, min(0.95, conf)), 2) if conf is not None else None
+    try:
+        proposal["suggested_allocation_pct"] = round(max(0.0, min(MAX_ALLOC, float(proposal.get("suggested_allocation_pct")))), 2)
+    except (TypeError, ValueError):
+        proposal["suggested_allocation_pct"] = None
+        notes.append("trader gave no allocation; size left to the risk committee and Kelly engine")
     if action == "HOLD":
         for k in ("stop_loss", "target_1", "target_2"):
             proposal[k] = proposal.get(k) if isinstance(proposal.get(k), (int, float)) else None

@@ -5,7 +5,8 @@ Allows creating, backtesting, and generating strategies via Natural Language & D
 
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, Query, HTTPException, Body
+from apps.api.app.core.security import require_api_key
+from fastapi import Depends, APIRouter, Query, HTTPException, Body
 from services.strategy_dsl.schema import StrategyDefinition, RuleGroup, ConditionRule, RiskManagementConfig, PositionSizingConfig
 from services.backtest_engine.engine import BacktestEngine
 from packages.market_data.factory import get_market_provider
@@ -91,7 +92,7 @@ _DSL_SCHEMA = """{
 }"""
 
 
-@router.post("/generate-from-prompt")
+@router.post("/generate-from-prompt", dependencies=[Depends(require_api_key)])
 async def generate_strategy_from_prompt(req: NLStrategyRequest):
     """LongCat 2.5 translates a plain-English idea into the strict, sandboxed Strategy DSL."""
     from agents.llm_provider import LLMClient

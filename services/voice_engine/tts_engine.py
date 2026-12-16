@@ -44,21 +44,16 @@ class KokoroTTSEngine:
                 "text_snippet": (text[:117] + "...") if len(text) > 120 else text,
             }
         except Exception as exc:
-            # No TTS engine installed: write a valid silent-WAV placeholder so
-            # downstream readers don't choke, and clearly flag that no real
-            # audio was synthesized. Install `edge-tts` to enable real TTS.
-            wav_path = out_path.with_suffix(".wav")
-            duration_sec = max(1.0, round(len(text.split()) / 2.5, 1))
-            self._write_silent_wav(wav_path, duration_sec)
+            # No real speech could be made: say so and write NO file (a silent placeholder would let the
+            # avatar step render a "successful" video with no voice).
             return {
-                "status": "NO_ENGINE",
-                "engine": "silent-wav-placeholder",
-                "file_path": str(wav_path),
-                "filename": wav_path.name,
-                "duration_est_sec": duration_sec,
+                "status": "NOT_AVAILABLE",
+                "engine": None,
+                "file_path": None,
+                "filename": None,
                 "text_snippet": (text[:117] + "...") if len(text) > 120 else text,
-                "error": str(exc),
-                "hint": "pip install edge-tts  # for real en-IN voice synthesis",
+                "error": f"{type(exc).__name__}: {exc}",
+                "hint": "pip install edge-tts (needs internet access to Microsoft's speech service)",
             }
 
     @staticmethod

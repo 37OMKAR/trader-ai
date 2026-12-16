@@ -135,8 +135,14 @@ def test_backtest_agency_endpoints(client):
     assert client.get(f"/api/v1/backtest-agency/reports/{name}").text.startswith("# Independent Backtest Report")
 
 
-def test_api_scan(client):
+def test_api_scan(client, monkeypatch):
     import time
+    import agents.multibagger.agency as ag
+    from agents.tests.test_multibagger import snap
+
+    async def fake_fetch(sym):
+        return snap()
+    monkeypatch.setattr(ag, "fetch_snapshot", fake_fetch)
     r = client.post("/api/v1/multibagger/scan", json={"symbols": ["TCS", "INFY"], "top_n": 1})
     assert r.status_code == 200, r.text
     rid = r.json()["run_id"]
@@ -146,5 +152,6 @@ def test_api_scan(client):
             break
         time.sleep(0.1)
     assert st["status"] == "DONE", st
-    assert client.get("/api/v1/multibagger/latest").status_code == 200
-    assert len(client.get("/api/v1/multibagger/universe").json()["lenses"]) == 10
+    latest = client.get("/api/v1/multibagger/latest").json()
+    assert len(latest["picks"]) == 1 and len(latest["picks"][0]["views"]) == 12
+    assert len(client.get("/api/v1/multibagger/universe").json()["lenses"]) == 12

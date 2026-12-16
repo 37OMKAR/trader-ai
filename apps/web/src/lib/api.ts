@@ -19,11 +19,19 @@ const BASE_URL =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL) || "";
 const API = `${BASE_URL}/api/v1`;
 
+// Set NEXT_PUBLIC_MARKET_AI_API_KEY to the same value as MARKET_AI_API_KEY to switch on API-key protection.
+// Fine for a dashboard that only you open on your own PC; anyone who can load the page can read it.
+const API_KEY = (typeof process !== "undefined" && process.env.NEXT_PUBLIC_MARKET_AI_API_KEY) || "";
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API}${path}`, {
     cache: "no-store",
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(API_KEY ? { "X-API-Key": API_KEY } : {}),
+      ...((init?.headers as Record<string, string>) || {}),
+    },
   });
   if (!res.ok) {
     const body = await res.text().catch(() => "");

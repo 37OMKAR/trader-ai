@@ -12,7 +12,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from apps.api.app.core.security import require_api_key
+from fastapi import Depends, APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from agents import data_room as dr
@@ -29,7 +30,7 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = "dashboard"
 
 
-@router.post("/chat")
+@router.post("/chat", dependencies=[Depends(require_api_key)])
 async def chat(req: ChatRequest):
     run_id = f"HRM-{uuid.uuid4().hex[:8].upper()}"
     run = {"run_id": run_id, "status": "RUNNING", "events": [], "answer": None, "error": None,
@@ -76,7 +77,7 @@ _ROLES = {
 }
 
 
-@router.post("/agent/{role}/{symbol}")
+@router.post("/agent/{role}/{symbol}", dependencies=[Depends(require_api_key)])
 async def run_one_agent(role: str, symbol: str):
     """Run one specialist subagent on live data. Roles: fundamentals | technicals | sentiment | macro."""
     if role not in _ROLES:

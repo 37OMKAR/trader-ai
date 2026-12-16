@@ -6,7 +6,8 @@ Serves live neural TTS audio files and talking avatar briefing videos.
 from typing import Optional
 from pathlib import Path
 from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException
+from apps.api.app.core.security import require_api_key
+from fastapi import Depends, APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from services.voice_engine.tts_engine import KokoroTTSEngine
 from services.voice_engine.avatar_engine import TalkingAvatarEngine
@@ -28,12 +29,12 @@ class AvatarVideoRequest(BaseModel):
     text: Optional[str] = None  # web client sends `text`
 
 
-@router.post("/synthesize-briefing")
+@router.post("/synthesize-briefing", dependencies=[Depends(require_api_key)])
 async def synthesize_briefing(req: BriefingAudioRequest):
     return await tts_engine.synthesize_briefing_audio(req.text)
 
 
-@router.post("/generate-avatar")
+@router.post("/generate-avatar", dependencies=[Depends(require_api_key)])
 async def generate_avatar(req: AvatarVideoRequest):
     script = (req.script_text or req.text or "").strip()
     if not script:

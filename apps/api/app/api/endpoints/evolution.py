@@ -5,7 +5,8 @@ Critiques backtest weaknesses and generates next-generation strategy mutations.
 
 from typing import Dict, Any, Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, Body, HTTPException
+from apps.api.app.core.security import require_api_key
+from fastapi import Depends, APIRouter, Body, HTTPException
 from services.strategy_dsl.schema import StrategyDefinition
 from services.strategy_evolution.evolution_agent import StrategyEvolutionAgent
 from services.backtest_engine.engine import BacktestEngine
@@ -29,7 +30,7 @@ class EvolutionRequest(BaseModel):
     generations: int = 1
 
 
-@router.post("/evolve")
+@router.post("/evolve", dependencies=[Depends(require_api_key)])
 async def evolve_strategy(req: EvolutionRequest = Body(...)):
     """Critique strategy backtest metrics and breed an evolved next-generation DSL strategy."""
     if req.strategy and req.backtest_result:

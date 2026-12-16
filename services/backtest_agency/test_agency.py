@@ -46,7 +46,7 @@ async def test_full_audit_report(tmp_path, monkeypatch):
     past = (datetime.now(IST_TIMEZONE) - timedelta(days=40)).replace(hour=11)
     for sym, act in (("TCS", "BUY"), ("INFY", "SELL"), ("RELIANCE", "HOLD")):
         e = await mem.record_decision({"symbol": sym, "action": act, "entry_price": 1000.0, "stop_loss": 970.0 if act == "BUY" else 1030.0,
-                                       "target_1": 1060.0 if act == "BUY" else 940.0, "confidence": 0.55, "pm_decision": "APPROVE",
+                                       "target_1": 1060.0 if act == "BUY" else 940.0, "confidence": 0.55, "pm_decision": "APPROVE", "data_mode": "SIMULATED_TEST_DATA",
                                        "views": {"Technical Analyst": "BULLISH", "Lead Trader": act}})
         e["recorded_at"] = past.isoformat()
     from agents.tests import fake_longcat
@@ -57,3 +57,69 @@ async def test_full_audit_report(tmp_path, monkeypatch):
     assert (tmp_path / "bt" / "latest.json").exists()
     assert r["counts"]["graded"] >= 2, r["counts"]
     assert r["agent_scorecard"]["Technical Analyst"]["5d"]["graded"] == 3
+
+
+@pytest.mark.anyio
+async def test_multibagger_picks_graded_fairly(tmp_path, monkeypatch):
+    """Entry = next open; NIFTY over the same sessions; delisted picks graded as losses; repeats counted once."""
+    import json
+    import agents.multibagger.agency as mb
+    import services.backtest_agency.agency as ag
+    monkeypatch.setattr(mb, "DIR", tmp_path)
+    picked = IST_TIMEZONE.localize(datetime(2026, 1, 5, 18, 0))
+    picks = [{"run_id": "R1", "symbol": "GOOD", "picked_at": picked.isoformat(), "price_at_pick": 100.0,
+              "verdict": "STARTER_POSITION", "expected_multiple": 2.0, "views": {"Moat": "YES"}},
+             {"run_id": "R2", "symbol": "GOOD", "picked_at": picked.isoformat(), "price_at_pick": 100.0,
+              "verdict": "STARTER_POSITION", "expected_multiple": 2.0, "views": {"Moat": "YES"}},
+             {"run_id": "R1", "symbol": "GONE", "picked_at": picked.isoformat(), "price_at_pick": 50.0,
+              "verdict": "STARTER_POSITION", "expected_multiple": 2.0, "views": {}}]
+    (tmp_path / "picks.json").write_text(json.dumps(picks))
+    start = datetime(2026, 1, 1)
+    good = bars(start, [(100, 100, 100, 100)] * 4 + [(110, 112, 108, 110)] + [(110, 220, 110, 200)] * 60)
+    nifty = bars(start, [(1000, 1000, 1000, 1000)] * 4 + [(1050, 1050, 1050, 1050)] + [(1050, 1100, 1050, 1100)] * 60)
+    gone = bars(start, [(50, 50, 50, 40)] * 4)          # stopped trading the day before the pick
+
+    class P:
+        provider_name = "test"
+
+        async def get_history(self, sym, tf, start_date=None, limit=100, **k):
+            return {"GOOD": good, "NIFTY 50": nifty, "GONE": gone}[sym]
+    agency = ag.BacktestAgency.__new__(ag.BacktestAgency)
+    agency.provider, agency._bars, agency._since, agency.data_errors = P(), {}, {}, {}
+    r = await agency._multibagger([])
+    g = [x for x in r["picks"] if x["symbol"] == "GOOD"][0]
+    assert g["entry_next_open"] == 110 and g["multiple_so_far"] == round(200 / 110, 2)
+    assert g["nifty_pct"] == round((1100 / 1050 - 1) * 100, 1)     # same window: next open -> last close
+    gone_row = [x for x in r["picks"] if x["symbol"] == "GONE"][0]
+    assert gone_row["status"] == "NO_TRADING_ASSUMED_LOSS" and gone_row["return_pct"] == -20.0
+    v = r["by_verdict"]["STARTER_POSITION"]
+    assert v["stocks"] == 2 and v["assumed_losses"] == 1             # GOOD once despite two runs
+
+
+@pytest.mark.anyio
+async def test_vanished_ticker_counts_as_loss(tmp_path, monkeypatch):
+    import json
+    import agents.multibagger.agency as mb
+    import services.backtest_agency.agency as ag
+    monkeypatch.setattr(mb, "DIR", tmp_path)
+    picked = IST_TIMEZONE.localize(datetime(2026, 1, 5, 18, 0))
+    (tmp_path / "picks.json").write_text(json.dumps([{"run_id": "R", "symbol": "DELISTED", "picked_at": picked.isoformat(),
+                                                      "price_at_pick": 10.0, "verdict": "STARTER_POSITION",
+                                                      "expected_multiple": 2.0, "views": {"Moat": "YES"}}]))
+    nifty = bars(datetime(2026, 1, 1), [(1000, 1000, 1000, 1000)] * 4 + [(1000, 1100, 1000, 1100)] * 60)
+
+    class P:
+        provider_name = "test"
+
+        async def get_history(self, sym, tf, start_date=None, limit=100, **k):
+            if sym == "DELISTED":
+                raise RuntimeError("Yahoo returned no history")
+            return nifty
+    agency = ag.BacktestAgency.__new__(ag.BacktestAgency)
+    agency.provider, agency._bars, agency._since, agency.data_errors = P(), {}, {}, {}
+    r = await agency._multibagger([])
+    row = r["picks"][0]
+    assert row["status"] == "NO_TRADING_ASSUMED_LOSS" and row["return_pct"] == -100.0
+    assert row["alpha_pct"] is not None and row["alpha_pct"] < -100
+    assert r["by_verdict"]["STARTER_POSITION"]["assumed_losses"] == 1
+    assert r["lens_yes_beat_nifty"]["Moat"]["hit_rate_pct"] == 0.0

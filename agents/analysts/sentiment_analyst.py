@@ -42,7 +42,8 @@ class SentimentAnalystAgent(BaseAgent):
         return {
             "agent": self.name,
             "symbol": symbol,
-            "sentiment_score": int(clamp(out.get("sentiment_score"), 0, 100, 50)),
+            "sentiment_score": (int(clamp(out.get("sentiment_score"), 0, 100, 0))
+                                if isinstance(out.get("sentiment_score"), (int, float)) else None),
             "sentiment_classification": str(out.get("sentiment_classification", "NEUTRAL")).upper(),
             "confidence": clamp(out.get("confidence"), 0, 1, 0.4),
             "pcr_ratio": options.get("pcr_oi"),

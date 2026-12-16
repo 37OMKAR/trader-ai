@@ -23,6 +23,14 @@ class AggressiveRiskDebator(BaseAgent):
                                {"trade": trade_proposal, "market_regime": market_regime, "context": context},
                                SCHEMA, symbol=symbol, temperature=0.5)
         return {"agent": self.name, "stance": "MAX_GROWTH",
-                "recommended_allocation_pct": round(clamp(out.get("recommended_allocation_pct"), 0, 20, 10), 2),
+                "recommended_allocation_pct": _opt_alloc(out.get("recommended_allocation_pct"), 20),
                 "stop_loss_leeway": out.get("stop_loss_view"),
                 "argument": out.get("argument", ""), "conditions": as_list(out.get("conditions"))}
+
+
+def _opt_alloc(v, hi):
+    """None when the model gave no usable number (shown as 'no view'), never a made-up default."""
+    try:
+        return round(max(0.0, min(hi, float(v))), 2)
+    except (TypeError, ValueError):
+        return None

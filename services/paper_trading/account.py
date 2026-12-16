@@ -83,9 +83,11 @@ class PaperTradingAccount:
                 total_qty = pos["quantity"] + quantity
                 total_val = (pos["quantity"] * pos["average_price"]) + (quantity * fill_price)
                 pos["average_price"] = round(total_val / total_qty, 2)
+                pos["cost_total"] = pos.get("cost_total", pos["quantity"] * pos["average_price"]) + total_cost
                 pos["quantity"] = total_qty
                 pos["stop_loss"] = stop_loss or pos.get("stop_loss")
                 pos["target"] = target or pos.get("target")
+                pos["last_added_time"] = now.isoformat()  # time exits count from the latest add
             else:
                 self.positions[symbol] = {
                     "symbol": symbol,
@@ -94,6 +96,8 @@ class PaperTradingAccount:
                     "entry_time": now.isoformat(),
                     "stop_loss": stop_loss or round(fill_price * 0.97, 2),
                     "target": target or round(fill_price * 1.06, 2),
+                    "levels_source": "given" if (stop_loss and target) else "default -3% stop / +6% target (none given)",
+                    "cost_total": total_cost,  # includes the buy fee, so realized P&L is not overstated
                 }
 
             order_record = {
@@ -129,7 +133,9 @@ class PaperTradingAccount:
             pos = self.positions[symbol]
             gross_proceeds = fill_price * quantity
             net_proceeds = gross_proceeds - fee
-            cost_basis = pos["average_price"] * quantity
+            cost_total = pos.get("cost_total", pos["average_price"] * pos["quantity"])
+            cost_basis = cost_total * quantity / pos["quantity"]  # includes the share of buy fees
+            pos["cost_total"] = cost_total - cost_basis
 
             trade_pnl = net_proceeds - cost_basis
             self.realized_pnl += trade_pnl
@@ -164,11 +170,15 @@ class PaperTradingAccount:
         current_market_value = 0.0
         positions_list = []
 
+        stale: List[str] = []
         for symbol, pos in self.positions.items():
             qty = pos["quantity"]
             avg_price = pos["average_price"]
-            ltp = current_quotes.get(symbol, avg_price)
-            
+            live = current_quotes.get(symbol)
+            if live is None:
+                stale.append(symbol)  # no live price: valued at cost and flagged, P&L shown as unknown
+            ltp = live if live is not None else avg_price
+
             pos_invested = qty * avg_price
             pos_current = qty * ltp
             unrealized_pnl = pos_current - pos_invested
@@ -181,11 +191,13 @@ class PaperTradingAccount:
                 "symbol": symbol,
                 "quantity": qty,
                 "average_price": avg_price,
-                "current_price": ltp,
+                "current_price": live,
+                "price_stale": live is None,
                 "invested_value": round(pos_invested, 2),
                 "current_value": round(pos_current, 2),
-                "unrealized_pnl": round(unrealized_pnl, 2),
-                "unrealized_pnl_pct": unrealized_pnl_pct,
+                "unrealized_pnl": round(unrealized_pnl, 2) if live is not None else None,
+                "unrealized_pnl_pct": unrealized_pnl_pct if live is not None else None,
+                "levels_source": pos.get("levels_source", "given"),
                 "stop_loss": pos.get("stop_loss"),
                 "target": pos.get("target"),
                 "entry_time": pos.get("entry_time"),
@@ -207,6 +219,8 @@ class PaperTradingAccount:
             "unrealized_pnl": round(current_market_value - invested_value, 2),
             "total_pnl": round(total_pnl, 2),
             "total_pnl_pct": total_pnl_pct,
+            "stale_price_symbols": stale,
+            "valuation_complete": not stale,
             "total_fees_paid": round(self.total_fees_paid, 2),
             "open_positions_count": len(positions_list),
             "positions": positions_list,

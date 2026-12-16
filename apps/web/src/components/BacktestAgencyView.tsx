@@ -114,7 +114,7 @@ export function BacktestAgencyView() {
               <table className="w-full"><thead><tr className="text-[#64748b] text-left"><th>Picked</th><th>Symbol</th><th>Verdict</th><th>Expected</th><th>P(10x+)</th><th>Entry</th><th>Now</th><th>Multiple</th><th>vs NIFTY %</th><th>Days</th></tr></thead>
                 <tbody>{report.multibagger_picks.picks.map((x: any, i: number) => (
                   <tr key={i} className="border-t border-[#1e293b] text-[#cbd5e1]"><td className="py-1">{x.picked_at?.slice(0, 10)}</td><td className="text-white">{x.symbol}</td>
-                    <td>{x.verdict}</td><td>{x.expected_multiple}x</td><td>{x.p_10x_plus}%</td><td>{fmt(x.entry_next_open)}</td><td>{fmt(x.last)}</td>
+                    <td>{x.verdict}</td><td>{x.expected_multiple == null ? "—" : `${x.expected_multiple}x`}</td><td>{x.p_10x_plus == null ? "—" : `${x.p_10x_plus}%`}</td><td>{fmt(x.entry_next_open)}</td><td>{fmt(x.last)}</td>
                     <td>{fmt(x.multiple_so_far)}{x.multiple_so_far ? "x" : ""}</td><td>{fmt(x.alpha_pct)}</td><td>{fmt(x.days)}</td></tr>
                 ))}</tbody></table>
               <div className="text-[10px] text-[#64748b] mt-1">{report.multibagger_picks.note}</div>

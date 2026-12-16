@@ -44,7 +44,8 @@ class RiskManagementAgent(BaseAgent):
         risk_ps, reward_ps = abs(entry - stop), abs(t1 - entry)
         risk_pct = risk_ps / entry * 100
         rr = reward_ps / max(risk_ps, 0.01)
-        alloc = min(self.max_position_pct, allocation_pct if allocation_pct is not None else trade["suggested_allocation_pct"])
+        base = allocation_pct if allocation_pct is not None else trade.get("suggested_allocation_pct")
+        alloc = min(self.max_position_pct, base if base is not None else 0.0)
         shares = int(portfolio_value * alloc / 100 / entry)
         notes = []
         max_risk_inr = portfolio_value * self.max_trade_risk_pct / 100

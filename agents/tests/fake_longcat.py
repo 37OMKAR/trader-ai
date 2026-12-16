@@ -64,10 +64,10 @@ def _answer(system: str, user: str) -> dict:
                 "expected_multiple": 9, "max_position_pct_of_risk_capital": 2, "thesis": "Long runway.",
                 "agreement": "Growth is real.", "disagreement": "Valuation.", "milestones_to_watch": ["margins"],
                 "kill_criteria": ["promoter pledging rises"], "honest_note": "Most such bets fail."}
-    if "potential multibaggers" in s:
+    if "compound many-fold" in s:
         return {"verdict": "YES", "multibagger_score": 64, "thesis": "Strong growth runway.",
                 "why_it_could_multiply": ["capacity expansion"], "what_must_go_right": ["execution"],
-                "risks": ["valuation"], "kill_signals": ["margin collapse"]}
+                "risks": ["valuation"], "kill_signals": ["margin collapse"], "figures_cited": ["FCF yield 6.5%"]}
     if "Strategy" in s or "quant strategy engineer" in s:
         return {"strategy_id": "RSI_DIP", "name": "RSI dip", "description": "Buy RSI dips", "timeframe": "1D",
                 "entry_rules": {"logical_operator": "AND", "conditions": [{"feature": "rsi_14", "operator": "<", "threshold": 35}]},

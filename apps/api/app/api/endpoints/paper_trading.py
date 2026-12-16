@@ -49,7 +49,7 @@ async def get_paper_account_summary(user: str = Depends(caller_id)):
             stale.append(sym)
 
     summary = account.get_portfolio_summary(current_quotes=quotes_map)
-    summary["stale_price_symbols"] = stale
+    summary["stale_price_symbols"] = sorted(set(stale) | set(summary.get("stale_price_symbols") or []))
     summary["data_provider"] = live_provider.provider_name
 
     # Persist live state to DB
@@ -108,22 +108,23 @@ async def place_paper_order(req: OrderPlacementRequest, user: str = Depends(call
     try:
         async with async_session_factory() as session:
             trade_model = PaperTradeModel(
-                trade_id=result["order_id"],
+                trade_id=result["order"]["order_id"],
                 account_id=account.account_id,
                 strategy_id="MANUAL_EXECUTION",
                 symbol=sym,
                 side=req.action,
                 quantity=req.quantity,
-                price=result["price"],
-                amount=result["price"] * req.quantity,
-                fee=result.get("fee", 20.0),
+                price=result["order"]["price"],
+                amount=result["order"]["price"] * req.quantity,
+                fee=result["order"]["fee"],
                 order_type=req.order_type,
                 status="FILLED",
             )
             session.add(trade_model)
             await session.commit()
     except Exception as exc:
-        logger.error("trade persistence failed for order %s: %s", result.get("order_id"), exc)
+        logger.error("trade persistence failed for order %s: %s", result["order"].get("order_id"), exc)
+        result["db_persisted"] = False
 
     return result
 

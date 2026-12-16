@@ -1,4 +1,4 @@
-"""The 10 investor lenses. Each agent applies the publicly described principles of a school of investing.
+"""The 12 investor lenses. Each agent applies the publicly described principles of a school of investing.
 They are analysis styles, not the people themselves: no agent claims to speak for any real investor."""
 
 LENSES = [
@@ -41,6 +41,17 @@ LENSES = [
                  "rate, total addressable market in 5-10 years and its plausible share."),
     },
     {
+        "key": "valuation", "name": "Intrinsic Value Analyst", "inspired_by": "Aswath Damodaran's and Michael Mauboussin's published valuation methods",
+        "role": ("Value the business. Use the reverse DCF in the data (the growth today's price already implies) and "
+                 "compare it with what the business has delivered and could plausibly deliver. Check FCF yield, "
+                 "EV/EBITDA and P/E against growth. Tell a story that fits the numbers, and numbers that fit the story."),
+    },
+    {
+        "key": "deep_value", "name": "Asymmetric Value Analyst", "inspired_by": "Benjamin Graham's and Mohnish Pabrai's published ideas",
+        "role": ("Look for asymmetric bets: 'heads I win, tails I don't lose much'. Margin of safety from book value, "
+                 "cash generation and low multiples; how much can you lose from here versus how much you can make."),
+    },
+    {
         "key": "forensic", "name": "Forensic Accounting Analyst", "inspired_by": "forensic short-seller research practice",
         "role": ("Look for accounting and governance red flags: earnings growth without cash flow, rising receivables, "
                  "related-party dealings, promoter pledging, frequent equity dilution, auditor issues, aggressive "
@@ -53,13 +64,13 @@ LENSES = [
                  "move is already extended and what a sensible entry would look like."),
     },
     {
-        "key": "macro", "name": "Sector Cycle & Macro Analyst", "inspired_by": "top-down cycle analysis",
+        "key": "cycle", "name": "Sector Cycle & Macro Analyst", "inspired_by": "top-down cycle analysis",
         "role": ("Judge where the sector is in its cycle (early, mid, late, peak), government policy tailwinds or "
                  "risks, commodity and rate sensitivity, global competition, and whether today's growth is structural "
                  "or a cyclical peak that will mean-revert."),
     },
     {
-        "key": "devil", "name": "Devil's Advocate (Wipeout Risk)", "inspired_by": "pre-mortem risk analysis",
+        "key": "devil", "name": "Devil's Advocate (Wipeout Risk)", "inspired_by": "pre-mortem risk analysis and Nassim Taleb's published ideas on fragility",
         "role": ("Your job is to argue AGAINST the investment. Run a pre-mortem: it is 5 years later and the stock "
                  "fell 80-100%. Write the most likely story of how that happened. Estimate the real probability of a "
                  "large permanent loss. Point out valuation already pricing in perfection, competition, dilution, "
@@ -68,13 +79,15 @@ LENSES = [
 ]
 
 LENS_SCHEMA = """{
+  "abstain": "true only if the data is too thin to judge (then the other fields can be empty)",
   "verdict": "STRONG_YES | YES | MAYBE | NO | STRONG_NO",
   "multibagger_score": 0-100,
   "thesis": "3-4 sentences using the actual figures",
   "why_it_could_multiply": ["specific reasons"],
   "what_must_go_right": ["conditions that must happen"],
   "risks": ["specific risks"],
-  "kill_signals": ["observable signs the thesis is broken"]
+  "kill_signals": ["observable signs the thesis is broken"],
+  "figures_cited": ["the exact data figures your verdict rests on, e.g. 'FCF yield 6.2%'"]
 }"""
 
 STRATEGIST_SCHEMA = """{
@@ -86,7 +99,7 @@ STRATEGIST_SCHEMA = """{
   "expected_multiple": "number, probability-weighted, e.g. 1.8",
   "max_position_pct_of_risk_capital": 0-5,
   "thesis": "the core case in 4-6 sentences",
-  "agreement": "where the 10 analysts agree",
+  "agreement": "where the analysts agree",
   "disagreement": "where they disagree and who is more convincing",
   "milestones_to_watch": ["..."],
   "kill_criteria": ["sell if ..."],

@@ -13,7 +13,7 @@
   <img alt="Next.js" src="https://img.shields.io/badge/Next.js-15-000000?style=for-the-badge&logo=next.js&logoColor=white">
 </p>
 <p>
-  <img alt="Tests" src="https://img.shields.io/badge/tests-78%20passing-success?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-106%20passing-success?style=flat-square">
   <img alt="Agents" src="https://img.shields.io/badge/agents-14%20%2B%20Hermes%20chief-blueviolet?style=flat-square">
   <img alt="Data" src="https://img.shields.io/badge/data-live%20Yahoo%20%2B%20NSE%2C%20no%20dummy%20data-orange?style=flat-square">
   <img alt="Money" src="https://img.shields.io/badge/money-paper%20only-lightgrey?style=flat-square">
@@ -106,31 +106,28 @@ Talk to Hermes in plain English: *"Compare HDFCBANK and ICICIBANK for a 1-month 
 
 A separate agency that grades every call the firm ever made **against prices after the call**. It reports win rate, net return after costs, **alpha vs NIFTY 50**, profit factor, R-multiple, drawdown, Sharpe, confidence calibration, and **a hit-rate scorecard for every agent**. A skeptical Chief Auditor (a separate LongCat persona that never sees the firm's reasoning) writes the opinion. **Download report (.md)** saves the full report. More in [section 7](#7-the-independent-backtest-agency).
 
-### 2.4b Multibagger Discovery Agency — hunting the next 10-baggers, honestly
-A separate agency for **long-term, high-growth bets** (3–10 years):
-1. **Screener (code, live data)** scores ~90 growth mid/small caps (EMS, defence, rail, power, cables, capital markets, IT, consumption, healthcare, chemicals) on revenue and earnings growth, ROE, debt, market cap and momentum. You can also give it your own list.
-2. The top candidates (1–5) go to **10 analysts**, each applying a different investing school's published principles:
+### 2.4b Multibagger Discovery Agency — research-grade hunting for 10-baggers, with honest odds
+Built on what the evidence says actually predicts very large winners, and audited by two independent reviewer agents.
 
-| # | Agent | Lens |
+**Evidence it is built on**
+| Source | What it found | How it is used |
 |---|---|---|
-| 1 | Moat & Owner-Earnings | Warren Buffett's published principles |
-| 2 | Quality Compounder | Charlie Munger / Philip Fisher |
-| 3 | Ten-Bagger Hunter | Peter Lynch (PEG, story, room to grow) |
-| 4 | India Multibagger Specialist | Approach described by Rakesh Jhunjhunwala / Radhakishan Damani |
-| 5 | First-Principles Disruption | Elon Musk's first-principles thinking |
-| 6 | Disruptive Innovation | S-curves, Wright's law (ARK-style research) |
-| 7 | Forensic Accountant | Red flags: cash flow, pledging, dilution, related parties |
-| 8 | Growth Momentum | William O'Neil CAN SLIM, Druckenmiller |
-| 9 | Sector Cycle & Macro | Early / mid / late cycle, policy |
-| 10 | Devil's Advocate | Pre-mortem: how this loses 80–100% |
+| Yartseva, *The Alchemy of Multibagger Stocks* (Birmingham City Univ., CAFE WP 33, 2025) — 464 US stocks that rose 10x+ in 2009-2024 | Free-cash-flow yield is the strongest predictor; then book-to-market (with positive operating profit), small size, ROA; assets growing faster than EBITDA cuts next-year return by 4-11 pts; stocks near their 12-month high do worse; 3/6-month momentum reverses; past earnings growth is **not** predictive | Yartseva factor model (45% of the score) |
+| Motilal Oswal 19th Wealth Creation Study (2014) — 47 Indian 100-baggers, 1994-2014 | Size, Quality, Growth, Longevity, Price (SQGLP); typical start ≈ ₹250 cr market cap, little known | SQGLP model (40%); growth down-weighted because of Yartseva |
+| Piotroski (2000), Beneish (1999), Altman | Fundamental strength; earnings-manipulation risk; distress | Piotroski (15%) and forensic flags / vetoes |
+| virattt/ai-hedge-fund (open-source investor agents) | Code computes all numbers into one shared snapshot; personas only reason over it; failures abstain; identical inputs cached | Architecture of the 12 analysts |
 
-The analysts apply each school's published ideas; they don't claim to speak for any real person.
+**Pipeline**
+1. **Universe:** every stock in NIFTY Midcap 150 + Smallcap 250 + Microcap 250, downloaded live from niftyindices.com (651 stocks), or your own list.
+2. **Liquidity:** 3 months of real traded value; under ₹1 cr/day is skipped. Nothing is cut silently; the funnel shows every count.
+3. **Snapshot (code):** up to 4 years of annual statements plus 1 year of prices per stock. It computes FCF yield, book-to-market, ROA, ROCE, margins, CAGRs, cash conversion, split- and bonus-adjusted dilution, Piotroski, Beneish, Altman, and a reverse DCF (the growth today's price already implies). Missing data stays missing; it is never set to zero. Currency mismatches and NaN prices fail loudly.
+4. **Factor score:** Yartseva + SQGLP + Piotroski, counted only over checks that had data. Vetoes for negative equity and illiquidity; 8 points off per severe forensic flag.
+5. **12 analysts** (Buffett, Munger/Fisher, Lynch, Jhunjhunwala/Damani, first-principles, disruptive innovation, Damodaran valuation, Graham/Pabrai value, forensic, O'Neil/Druckenmiller momentum, sector cycle, devil's advocate). Each gets its own quantitative checklist and must cite the figures it relies on. A failed or malformed answer **abstains** and doesn't count as a vote. Identical inputs are cached, so re-running costs no tokens.
+6. **Strategist** sees every analyst (input is never truncated). Its outcome odds are blended 50/50 with a house prior set by the factor score, and the tails are capped (100x+ ≤ 1%, 10x+ ≤ 15%). If its answer is unusable: no odds and no position.
+7. **Hard rules:** STARTER POSITION needs at least 8 valid analyst views, fewer than 2 severe forensic flags, enough factor data and a valid strategist decision.
+8. **Tracking:** every pick is graded by the Backtest Agency from the next open. It is compared with NIFTY over the same sessions. Delisted or suspended picks count as losses, each stock counts once, and AVOID picks act as the control group.
 
-3. A **Chief Multibagger Strategist** weighs all 10 and returns: STARTER POSITION / WATCHLIST / AVOID, an **outcome probability table** (lose >70% · lose 0–70% · 1–3x · 3–10x · 10–100x · 100x+), an expected multiple, a maximum position size (≤5% of risk capital), milestones and sell-if (kill) criteria.
-4. **Honesty guard (code):** probabilities are normalised and capped at historical base rates (100x+ ≤ 1%, 10x+ ≤ 15%; `MULTIBAGGER_CAP_100X_PCT`, `MULTIBAGGER_CAP_10X_PCT`), and the expected multiple is recomputed from the capped odds.
-5. Every pick is saved (`artifacts/multibagger/picks.json`) and the **Backtest Agency tracks each one** from the next session's open: multiple so far, return vs NIFTY, by verdict (AVOID picks act as the control group) and per-analyst YES hit rate.
-
-A deep-dive costs about **120k tokens per candidate**; the budget guard applies.
+The house prior and the expected multiple are **uncalibrated judgements** until enough picks have matured. A deep-dive costs about 150k tokens per stock; the token budget guard applies.
 
 ### 2.5 Hermes Sentinel — the always-on settings
 <img src="docs/screenshots/sentinel.png" width="100%"/>
@@ -442,7 +439,8 @@ start_all.bat         &:: starts API (:8000) + dashboard (:3000) and opens the b
 | `BACKTEST_COST_PCT`, `BACKTEST_HORIZON_DAYS`, `BACKTEST_HOLD_BAND_PCT` | 0.15, 20, 3.0 | Backtest Agency rules |
 | `TAVILY_API_KEY`, `TINYFISH_API_KEY` | — | Optional web search for agents |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | — | Optional alerts |
-| `MARKET_AI_API_KEY` | — | If set, write endpoints need `X-API-Key` |
+| `MARKET_AI_API_KEY` | — | If set, every token-spending or state-changing endpoint needs `X-API-Key` |
+| `NEXT_PUBLIC_MARKET_AI_API_KEY` | — | Same value, so the dashboard sends the key (fine for a dashboard only you open) |
 | `DATABASE_URL` | sqlite `market_ai.db` | App database |
 
 **Sentinel / autopilot settings** are changed from the portal and saved in `artifacts/memory/sentinel.json`:
@@ -609,7 +607,7 @@ Everything the system generates goes in `artifacts/` (gitignored). Delete that f
 ## 15. Testing
 
 ```bash
-python -m pytest -q          # 78 tests, fully offline
+python -m pytest -q          # 106 tests, fully offline
 cd apps/web && npx tsc --noEmit && npx next build
 ```
 

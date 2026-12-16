@@ -27,7 +27,7 @@ async def brain_status():
     return {**brain.llm.status(), "memory": get_firm_memory().stats()}
 
 
-@router.post("/ask")
+@router.post("/ask", dependencies=[Depends(require_api_key)])
 async def ask_brain(req: AskRequest):
     """Talk to the firm. Uses the live market, the firm's memory and (optionally) one stock's live data."""
     return await get_company_brain().ask(req.question, req.symbol, req.history)

@@ -52,10 +52,16 @@ class NeutralRiskArbiter(BaseAgent):
              "kelly_engine": k, "india_vix": india_vix},
             SCHEMA, symbol=symbol, temperature=0.2,
         )
-        alloc = clamp(out.get("approved_allocation_pct"), 0, 15, k["kelly_allocation_pct"])
+        notes = []
+        try:
+            alloc = max(0.0, min(15.0, float(out.get("approved_allocation_pct"))))
+        except (TypeError, ValueError):
+            alloc = k["kelly_allocation_pct"]
+            notes.append(f"arbiter gave no size; used the Kelly engine's {alloc}%")
         # The arbiter may not exceed 1.25x the engine's Kelly size.
         cap = max(1.0, k["kelly_allocation_pct"] * 1.25)
         if alloc > cap:
+            notes.append(f"arbiter size {alloc}% capped at 1.25x Kelly ({round(cap, 2)}%)")
             alloc = cap
         return {
             "agent": self.name,
@@ -67,4 +73,5 @@ class NeutralRiskArbiter(BaseAgent):
             "india_vix": india_vix,
             "consensus_summary": out.get("consensus_summary", ""),
             "conditions": as_list(out.get("conditions")),
+            "notes": notes,
         }

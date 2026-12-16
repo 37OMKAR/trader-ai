@@ -11,7 +11,9 @@ from services.voice_engine.tts_engine import KokoroTTSEngine
 @pytest.mark.anyio
 async def test_tts_reports_engine_status():
     result = await KokoroTTSEngine().synthesize_briefing_audio("Good morning Dalal Street.", filename="t.mp3")
-    assert result["status"] in ("SUCCESS", "NO_ENGINE")
+    assert result["status"] in ("SUCCESS", "NOT_AVAILABLE")
+    if result["status"] == "NOT_AVAILABLE":
+        assert result["file_path"] is None
     if result["status"] == "SUCCESS":
         assert result["file_path"]
 

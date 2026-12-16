@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import uuid
 from datetime import datetime
@@ -84,7 +85,51 @@ class FirmMemory:
             self._data["decisions"].append(entry)
             self._data["decisions"] = self._data["decisions"][-self.MAX_DECISIONS:]
             await self._save()
+            # Permanent append-only archive: the working memory keeps the latest 500, the auditor reads them all.
+            line = json.dumps(entry, default=str, ensure_ascii=False) + "\n"
+            await asyncio.to_thread(self._append_archive, line)
             return entry
+
+    def _archive_path(self) -> Path:
+        return self.path.with_name("decisions_archive.jsonl")
+
+    def _append_archive(self, line: str) -> None:
+        with open(self._archive_path(), "a", encoding="utf-8") as f:
+            f.write(line)
+
+    def backfill_archive(self) -> int:
+        """One-time: copy decisions already in working memory into the archive (they predate it)."""
+        p = self._archive_path()
+        have = set()
+        if p.exists():
+            with open(p, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        have.add(json.loads(line)["decision_id"])
+                    except Exception:  # noqa: BLE001
+                        pass
+        missing = [d for d in self._data["decisions"] if d.get("decision_id") not in have]
+        if missing:
+            with open(p, "a", encoding="utf-8") as f:
+                for d in missing:
+                    f.write(json.dumps(d, default=str, ensure_ascii=False) + "\n")
+        return len(missing)
+
+    def all_decisions(self) -> List[Dict[str, Any]]:
+        """Every decision ever recorded (archive), with the newest in-memory state (e.g. reviews) taking priority."""
+        merged: Dict[str, Dict[str, Any]] = {}
+        p = self._archive_path()
+        if p.exists():
+            with open(p, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    try:
+                        d = json.loads(line)
+                        merged[d["decision_id"]] = d
+                    except Exception:  # noqa: BLE001 — a torn last line from a crash: skip it, say so
+                        logging.getLogger("market_ai.agents").warning("decision archive line %d unreadable", n)
+        for d in self._data["decisions"]:
+            merged[d["decision_id"]] = d
+        return sorted(merged.values(), key=lambda d: d.get("recorded_at") or "")
 
     async def mark_reviewed(self, decision_id: str, review: Dict[str, Any]) -> None:
         async with self._lock:
@@ -184,12 +229,27 @@ def get_firm_memory() -> FirmMemory:
     global _MEMORY
     if _MEMORY is None:
         _MEMORY = FirmMemory()
+        try:
+            n = _MEMORY.backfill_archive()
+            if n:
+                logging.getLogger("market_ai.agents").info("archived %d older decisions", n)
+        except OSError as exc:
+            logging.getLogger("market_ai.agents").error("decision archive backfill failed: %s", exc)
     return _MEMORY
 
 
-def _compact(data: Any, limit: int = 12000) -> str:
+class DataTooLarge(ValueError):
+    pass
+
+
+def _compact(data: Any, limit: int = 24000, strict: bool = False, who: str = "") -> str:
     text = json.dumps(data, default=str, ensure_ascii=False, separators=(",", ":"))
-    return text if len(text) <= limit else text[:limit] + "…(truncated)"
+    if len(text) <= limit:
+        return text
+    if strict:
+        raise DataTooLarge(f"{who}: prompt data is {len(text)} chars, over the {limit}-char limit (refusing to truncate)")
+    logging.getLogger("market_ai.agents").warning("%s: prompt data truncated from %d to %d chars", who, len(text), limit)
+    return text[:limit] + "…(truncated)"
 
 
 class BaseAgent:
@@ -208,9 +268,10 @@ class BaseAgent:
         return f"{FIRM_CHARTER}\n\nYOUR ROLE — {self.name}:\n{self.role}"
 
     async def think(self, task: str, data: Dict[str, Any], schema: str, symbol: Optional[str] = None,
-                    temperature: float = 0.3, use_memory: bool = True, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+                    temperature: float = 0.3, use_memory: bool = True, max_tokens: Optional[int] = None,
+                    data_limit: int = 24000, strict_data: bool = False) -> Dict[str, Any]:
         memory_text = self.memory.context_block(symbol) if use_memory else ""
-        user = f"TASK:\n{task}\n\nDATA (JSON):\n{_compact(data)}"
+        user = f"TASK:\n{task}\n\nDATA (JSON):\n{_compact(data, data_limit, strict_data, self.name)}"
         if memory_text:
             user += f"\n\nFIRM MEMORY:\n{memory_text}"
         return await self.llm.generate_json(self._system(), user, schema, temperature=temperature,
@@ -218,7 +279,7 @@ class BaseAgent:
 
     async def write(self, task: str, data: Dict[str, Any], symbol: Optional[str] = None,
                     temperature: float = 0.4, max_tokens: Optional[int] = None) -> str:
-        user = f"TASK:\n{task}\n\nDATA (JSON):\n{_compact(data)}\n\nFIRM MEMORY:\n{self.memory.context_block(symbol)}"
+        user = f"TASK:\n{task}\n\nDATA (JSON):\n{_compact(data, who=self.name)}\n\nFIRM MEMORY:\n{self.memory.context_block(symbol)}"
         return await self.llm.generate(self._system(), user, temperature=temperature,
                                        max_tokens=max_tokens, agent=self.name, deep=self.deep)
 
