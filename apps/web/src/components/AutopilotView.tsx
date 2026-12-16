@@ -88,6 +88,25 @@ export function AutopilotView() {
         ))}
       </div>
 
+      {s?.token_budget && (() => {
+        const b = s.token_budget; const m = (n: number) => `${(n / 1e6).toFixed(2)}M`;
+        const pct = Math.min(100, (b.used / b.budget) * 100), dpct = b.daily_limit ? Math.min(100, (b.today / b.daily_limit) * 100) : 0;
+        return (
+          <div className="terminal-card p-3 space-y-2">
+            <div className="flex flex-wrap gap-x-6 gap-y-1 text-[#cbd5e1]">
+              <span className="text-white font-bold">LONGCAT TOKEN BUDGET</span>
+              <span>Used {m(b.used)} of {m(b.budget)} ({b.used_pct}%)</span>
+              <span className="text-emerald-400">Left {m(b.remaining)}</span>
+              <span>Today {m(b.today)}{b.daily_limit ? ` / ${m(b.daily_limit)} cap` : ""}</span>
+              <span>≈ {b.tokens_per_committee ? `${Math.round(b.tokens_per_committee / 1000)}k per committee · ${b.committees_left} committees left` : "cost per committee after the first run"}</span>
+              <span>{b.days_left_at_current_rate ? `≈ ${b.days_left_at_current_rate} days at current pace` : ""}</span>
+            </div>
+            <div className="h-1.5 bg-[#1e293b] rounded"><div className="h-1.5 rounded bg-violet-500" style={{ width: `${pct}%` }} /></div>
+            {b.daily_limit > 0 && <div className="h-1 bg-[#1e293b] rounded"><div className={`h-1 rounded ${dpct > 90 ? "bg-rose-500" : "bg-cyan-500"}`} style={{ width: `${dpct}%` }} /></div>}
+          </div>
+        );
+      })()}
+
       <div className="terminal-card p-3 flex flex-wrap items-center gap-2">
         <span className="text-[#94a3b8]">Watchlist (max 10):</span>
         <input value={watch} onChange={(e) => setWatch(e.target.value)} className="flex-1 min-w-[260px] bg-[#0b1020] border border-[#1e293b] rounded px-2 py-1 text-white" />

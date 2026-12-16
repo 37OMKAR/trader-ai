@@ -284,6 +284,8 @@ class HermesSupervisorBrain:
                 "agents": self.roster,
             },
         }
+        from agents import token_budget
+        token_budget.record_committee(state["brain"]["tokens_this_run"])
         try:
             state["dossier_file_path"] = str(write_report_tree(state, sym))
         except OSError as exc:

@@ -306,7 +306,10 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
     # ── breadth / flows / sectors ─────────────────────────────────────────
     async def get_market_breadth(self) -> MarketBreadth:
         async def _load() -> MarketBreadth:
+            import time as _t
             try:
+                if _t.monotonic() < getattr(self, "_nse_breadth_off_until", 0.0):
+                    raise MarketDataUnavailable("skipped: NSE breadth failed recently")
                 data = await self._nse.index_constituents("NIFTY 500")
                 rows = [r for r in data.get("data", []) if r.get("symbol") != "NIFTY 500"]
                 adv_block = data.get("advance") or {}
@@ -328,7 +331,10 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                     timestamp=datetime.now(IST_TIMEZONE),
                 )
             except MarketDataUnavailable as exc:
-                logger.info("NSE breadth unavailable (%s); computing from tracked universe", exc)
+                if "skipped:" not in str(exc):
+                    # Don't hammer NSE: wait 6 hours before trying its breadth endpoint again.
+                    self._nse_breadth_off_until = _t.monotonic() + 6 * 3600
+                    logger.info("NSE breadth unavailable (%s); using tracked universe for 6 h", str(exc)[:160])
             quotes = await self.get_quotes_bulk([s["symbol"] for s in INDIAN_EQUITY_UNIVERSE])
             adv = sum(1 for q in quotes.values() if q.percent_change > 0)
             dec = sum(1 for q in quotes.values() if q.percent_change < 0)

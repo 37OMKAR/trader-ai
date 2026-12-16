@@ -405,6 +405,8 @@ start_all.bat         &:: starts API (:8000) + dashboard (:3000) and opens the b
 | `LONGCAT_MAX_TOKENS` | 8192 (min) | LongCat's reasoning counts against this. An empty reply is retried with double the tokens (up to 16,384) |
 | `LONGCAT_TIMEOUT` | 600 s | Per call. Gives up after 2 timeouts |
 | `LONGCAT_MAX_CONCURRENCY` | 8 | Parallel LLM calls |
+| `LONGCAT_TOKEN_BUDGET` | 52,000,000 | Prepaid tokens. Calls stop with a clear message when they're used up |
+| `LONGCAT_DAILY_TOKEN_LIMIT` | 1,500,000 | Daily cap (IST day, 0 = none) so the autopilot can't burn the budget. Usage is saved in `artifacts/memory/token_ledger.json` and shown on the Autopilot page |
 | `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY` | — | Optional backup brains, used only if LongCat fails |
 | `FIRM_NAME` | Trader Pro Capital | Shown in prompts and reports |
 | `HERMES_DEBATE_ROUNDS` | 1 | 2 adds a bull/bear rebuttal round (more tokens) |

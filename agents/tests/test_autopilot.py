@@ -42,3 +42,17 @@ async def test_autopilot_exits_on_target(tmp_path, monkeypatch):
     sell = acc.trade_history[-1]
     assert sell["action"] == "SELL" and sell["source"] == "autopilot" and "target" in sell["reason"]
     assert any(l["agent"] == "Autopilot" for l in s.state["log"])
+
+
+def test_token_budget_caps(tmp_path, monkeypatch):
+    from agents import token_budget as tb
+    monkeypatch.setenv("TOKEN_LEDGER_PATH", str(tmp_path / "l.json"))
+    monkeypatch.setenv("LONGCAT_TOKEN_BUDGET", "1000")
+    monkeypatch.setenv("LONGCAT_DAILY_TOKEN_LIMIT", "500")
+    tb.record("Lead Trader", 400)
+    tb.check()
+    tb.record("Lead Trader", 200)
+    with pytest.raises(tb.BudgetExhausted):
+        tb.check()
+    st = tb.status()
+    assert st["used"] == 600 and st["remaining"] == 400 and st["by_agent"]["Lead Trader"] == 600

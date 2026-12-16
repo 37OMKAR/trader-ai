@@ -83,6 +83,8 @@ USAGE = LLMUsage()
 _SEMAPHORE: Optional[asyncio.Semaphore] = None
 _RESOLVED_MODEL: Dict[str, str] = {}
 _THINKING_SWITCH: Dict[str, bool] = {}
+BRIEF_NUDGE = ("\n\nIMPORTANT: your previous attempt spent its whole budget thinking and produced no answer. "
+               "Think briefly (a few short steps), then write the final answer in the required format right away.")
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
@@ -193,6 +195,7 @@ class LLMClient:
                 for p in self.providers
             ],
             "usage": USAGE.as_dict(),
+            "token_budget": __import__("agents.token_budget", fromlist=["status"]).status(),
         }
 
     # ── public API ───────────────────────────────────────────────────────
@@ -205,6 +208,12 @@ class LLMClient:
                 "No LLM brain configured. Put LONGCAT_API_KEY=<your key> in the .env file "
                 "at the project root and restart the API."
             )
+        from agents import token_budget
+        try:
+            token_budget.check()
+        except token_budget.BudgetExhausted as exc:
+            USAGE.last_error = str(exc)
+            raise LLMUnavailableError(str(exc)) from exc
         msgs = [{"role": "system", "content": system_prompt}]
         msgs += messages or []
         msgs.append({"role": "user", "content": user_prompt})
@@ -216,10 +225,17 @@ class LLMClient:
             try:
                 text = await self._call(p, msgs, temperature, max_tokens, agent, deep)
                 if not text:
-                    # Usually the reply ran out of tokens (long answer or long thinking): retry with more room.
+                    # The reasoning ate the whole budget (finish_reason=length, empty content).
+                    # Retry 1: double the room and ask for short thinking.
                     bigger = min(max_tokens * 2, 16384)
-                    logger.info("%s: empty reply from %s, retrying with max_tokens=%s", agent, p.name, bigger)
-                    text = await self._call(p, msgs, temperature, bigger, agent, deep)
+                    nudge = msgs[:-1] + [{"role": "user", "content": msgs[-1]["content"] + BRIEF_NUDGE}]
+                    logger.info("%s: empty reply from %s, retrying with max_tokens=%s and a brevity nudge",
+                                agent, p.name, bigger)
+                    text = await self._call(p, nudge, temperature, bigger, agent, deep)
+                if not text and p.name == "longcat":
+                    # Retry 2: answer without the thinking phase.
+                    logger.info("%s: still empty, retrying %s with thinking disabled", agent, p.name)
+                    text = await self._call(p, nudge, temperature, bigger, agent, deep=False)
                 if text:
                     return text
                 errors.append(f"{p.name}: empty reply (answer did not fit in {max_tokens * 2} tokens)")
@@ -309,6 +325,10 @@ class LLMClient:
                             USAGE.last_model = f"{p.name}:{model}"
                             USAGE.last_latency_ms = int((time.monotonic() - t0) * 1000)
                             USAGE.per_agent[agent] = USAGE.per_agent.get(agent, 0) + 1
+                            if p.name == "longcat":
+                                from agents import token_budget
+                                token_budget.record(agent, int(usage.get("total_tokens") or
+                                                               (int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0))))
                             logger.info("%s: %s:%s answered in %.1fs (%s tokens, reasoning %s, fast=%s)", agent, p.name, model,
                                         time.monotonic() - t0, usage.get("completion_tokens"),
                                         (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), fast)

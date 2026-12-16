@@ -119,7 +119,8 @@ class Sentinel:
                 "market_open": st.value in ("OPEN", "SPECIAL_SESSION"),
                 "last_cycle_at": self.state["last_cycle_at"], "next_cycle_at": next_at,
                 "last_daily_at": self.state["last_daily_at"], "last_audit_at": self.state.get("last_audit_at"),
-                "runs": self.state["runs"][-20:][::-1], "log": self.state["log"][-150:]}
+                "runs": self.state["runs"][-20:][::-1], "log": self.state["log"][-150:],
+                "token_budget": __import__("agents.token_budget", fromlist=["status"]).status()}
 
     # ── internals ────────────────────────────────────────────────────────
     async def _log(self, ev: Dict[str, Any]) -> None:
@@ -192,7 +193,13 @@ class Sentinel:
             self.state["last_daily_at"] = now.isoformat()
             self._save()
 
+        from agents import token_budget
         for sym in list(self.config["watchlist"]):
+            try:
+                token_budget.check()
+            except token_budget.BudgetExhausted as exc:
+                await self._log({"agent": "Sentinel", "stage": "budget", "kind": "error", "message": str(exc)})
+                break
             self.state["activity"] = f"committee on {sym}"
             self.state["current_symbol"] = sym
             started = datetime.now(IST_TIMEZONE).isoformat()
