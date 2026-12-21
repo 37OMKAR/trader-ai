@@ -21,7 +21,7 @@ SCHEMA = """{
 
 class SentimentAnalystAgent(BaseAgent):
     name = "Sentiment Analyst"
-    role = ("Quantitative sentiment and positioning analyst for Indian markets. Judge the tone of the actual "
+    role = ("Quantitative sentiment and positioning analyst for Indian and US markets. Judge the tone of the actual "
             "headlines given, crowd behaviour in price and volume, and options positioning (PCR) if provided. "
             "Flag euphoria or panic as contrarian risk.")
 
@@ -56,6 +56,8 @@ class SentimentAnalystAgent(BaseAgent):
         }
 
     async def _options_positioning(self, symbol: str) -> Dict[str, Any]:
+        if str(symbol).upper().endswith(".US"):
+            return {"unavailable": "option-chain positioning is wired to NSE only; not used for US stocks"}
         try:
             from packages.derivatives_engine.option_chain import fetch_live_option_chain
             chain = await fetch_live_option_chain(symbol, num_strikes=21)

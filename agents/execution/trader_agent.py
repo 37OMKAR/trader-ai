@@ -45,7 +45,7 @@ def apply_guardrails(proposal: Dict[str, Any], last_price: float, atr: Optional[
     proposal["action"] = action
     entry = clamp(proposal.get("entry_price"), 0, 1e9, last_price)
     if not entry or abs(entry / last_price - 1) > 0.03:
-        notes.append(f"entry {proposal.get('entry_price')} too far from live price ₹{last_price}; set to live price")
+        notes.append(f"entry {proposal.get('entry_price')} too far from live price {last_price}; set to live price")
         entry = last_price
     proposal["entry_price"] = round(entry, 2)
     try:
@@ -100,14 +100,21 @@ class TraderAgent(BaseAgent):
     name = "Lead Trader"
     role = ("Head trader of a swing-trading desk. Weigh the four analyst reports and the bull/bear debate and "
             "decide BUY, SELL (bearish / exit) or HOLD. Levels must respect live price and ATR: stop-loss beyond "
-            "normal noise (≈1-2.5×ATR), target_1 at least 1.5× the risk. HOLD when the evidence is mixed. "
+            "normal noise (≈1-2.5×ATR), target_1 at least 1.5× the risk. "
+            "Decide on expected value, not on certainty: evidence is always somewhat mixed. Position size is set "
+            "by Kelly from your confidence and every trade has a hard stop, so a BUY at 0.50-0.60 confidence with "
+            "target_1 >= 1.5× the risk is a small, positive-expectancy bet and is the right call when the trend "
+            "and the bull case outweigh the bear case. Say SELL when the bear case clearly wins. Say HOLD only when "
+            "neither side has an edge, the reward/risk is below 1.5, or a concrete event (results within days, "
+            "fraud flag, broken trend) makes the levels meaningless. "
             "Your confidence must be a calibrated probability, not enthusiasm.")
 
     async def decide_trade(self, symbol: str, current_price: float, analyst_reports: Dict[str, Any],
                            bull_case: Dict[str, Any], bear_case: Dict[str, Any],
                            atr: Optional[float] = None, market_regime: Optional[str] = None) -> Dict[str, Any]:
         out = await self.think(
-            f"Decide the trade for {symbol}. Live price ₹{current_price}. ATR(14) ₹{atr}. Market regime: {market_regime}.",
+            f"Decide the trade for {symbol}. Live price {'$' if str(symbol).upper().endswith('.US') else '₹'}{current_price}. "
+            f"ATR(14) {atr}. Market regime: {market_regime}.",
             {"analyst_reports": analyst_reports, "bull_case": bull_case, "bear_case": bear_case,
              "live_price": current_price, "atr_14": atr, "market_regime": market_regime},
             SCHEMA, symbol=symbol, temperature=0.2,

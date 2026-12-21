@@ -35,10 +35,15 @@ class OrderPlacementRequest(BaseModel):
     target: Optional[float] = None
 
 
+def _acct_user(user: str, market: str) -> str:
+    """US positions live in a separate USD account (never mix currencies in one book)."""
+    return f"{user}_us" if (market or "IN").upper() == "US" else user
+
+
 @router.get("/account/summary")
-async def get_paper_account_summary(user: str = Depends(caller_id)):
-    """Returns live account balance, margin, positions, and mark-to-market P&L with database sync."""
-    account = _get_account(user)
+async def get_paper_account_summary(user: str = Depends(caller_id), market: str = Query("IN")):
+    """Live balance, positions and mark-to-market P&L. market=US shows the separate USD account."""
+    account = _get_account(_acct_user(user, market))
     quotes_map: Dict[str, float] = {}
     stale: List[str] = []
     for sym in account.positions.keys():
@@ -82,9 +87,10 @@ async def get_paper_account_summary(user: str = Depends(caller_id)):
 
 @router.post("/orders/place", dependencies=[Depends(require_api_key)])
 async def place_paper_order(req: OrderPlacementRequest, user: str = Depends(caller_id)):
-    """Submits and matches a simulated paper trading order against real live market feeds and commits to DB."""
-    account = _get_account(user)
+    """Submits and matches a simulated paper trading order against real live market feeds and commits to DB.
+    US symbols (ending .US) go to the USD account automatically."""
     sym = req.symbol.upper().strip()
+    account = _get_account(_acct_user(user, "US" if sym.endswith(".US") else "IN"))
     try:
         current_market_price = (await live_provider.get_quote(sym)).last_price
     except MarketDataUnavailable as exc:
@@ -138,6 +144,7 @@ async def reset_paper_account(
     req: Optional[AccountResetRequest] = Body(None),
     capital: float = Query(1_000_000.0, ge=10_000.0),
     user: str = Depends(caller_id),
+    market: str = Query("IN"),
 ):
     """Reset the caller's paper account to fresh virtual capital.
 
@@ -149,5 +156,5 @@ async def reset_paper_account(
     amount = (req.initial_balance if req is not None else capital)
     if amount < 10_000:
         raise HTTPException(status_code=400, detail="initial_balance must be at least 10,000.")
-    reset_account(user, amount)
+    reset_account(_acct_user(user, market), amount)
     return {"status": "SUCCESS", "message": f"Account reset with ₹{amount:,.2f} virtual capital."}

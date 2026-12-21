@@ -65,7 +65,7 @@ def yartseva_score(s: Dict[str, Any]) -> Dict[str, Any]:
     if m is None:
         c.append(_check("Market cap — no data", None, None))
     else:
-        c.append(_check("Market cap Rs cr (smaller better; bands are house rules)", m, m < 15_000,
+        c.append(_check("Market cap, Rs cr or INR-equivalent (smaller better; bands are house rules)", m, m < 15_000,
                         15 if m < 2_000 else 12 if m < 5_000 else 8 if m < 15_000 else 4 if m < 50_000 else 0, 15))
     roa = s.get("roa_pct")
     if roa is None:
@@ -199,6 +199,7 @@ def forensic_flags(s: Dict[str, Any]) -> Dict[str, Any]:
     elif dil is not None and dil > 5:
         flags.append(("watch", f"Share count up {dil}% (split/bonus-adjusted)"))
     de = s.get("debt_to_equity")
+    us = s.get("currency") == "USD"
     if de is None and not s.get("financial_company"):
         flags.append(("watch", "Debt not reported in the statements: leverage unknown"))
     if de is not None and not s.get("financial_company") and de > 1.5:
@@ -207,10 +208,12 @@ def forensic_flags(s: Dict[str, Any]) -> Dict[str, Any]:
     if ic is not None and not s.get("financial_company") and ic < 2:
         flags.append(("watch", f"Low interest cover {ic}x"))
     liq = s.get("avg_daily_traded_value_cr")
-    if liq is not None and liq < 0.2:
-        flags.append(("veto", f"Illiquid: average daily traded value Rs {liq} cr"))
-    elif liq is not None and liq < 1:
-        flags.append(("watch", f"Thin liquidity: Rs {liq} cr/day"))
+    shown = s.get("avg_daily_traded_value_display") or f"Rs {liq} cr"
+    veto_at, watch_at = (2.0, 8.0) if us else (0.2, 1.0)   # US: ~$0.25M / ~$1M a day
+    if liq is not None and liq < veto_at:
+        flags.append(("veto", f"Illiquid: average daily traded value {shown}"))
+    elif liq is not None and liq < watch_at:
+        flags.append(("watch", f"Thin liquidity: {shown}/day"))
     if s.get("assets_outgrowing_ebitda"):
         flags.append(("watch", "Assets growing faster than EBITDA (capital-hungry growth)"))
     sev = sum(1 for f in flags if f[0] == "severe")
@@ -280,7 +283,9 @@ def lens_checklist(key: str, s: Dict[str, Any]) -> Dict[str, Any]:
                       ("Debt/equity < 0.35", g("debt_to_equity"), None if g("debt_to_equity") is None else g("debt_to_equity") < 0.35),
                       ("Under-owned by institutions (< 40%)", g("institutional_holding_pct"), None if g("institutional_holding_pct") is None else g("institutional_holding_pct") < 40),
                       ("Small: market cap < Rs 20,000 cr", g("market_cap_cr"), None if g("market_cap_cr") is None else g("market_cap_cr") < 20_000)],
-        "india": [("Promoter/insider holding >= 50%", g("insider_promoter_holding_pct"), None if g("insider_promoter_holding_pct") is None else g("insider_promoter_holding_pct") >= 50),
+        "india": [(("Insider (founder) holding >= 15%" if g("currency") == "USD" else "Promoter/insider holding >= 50%"),
+                   g("insider_promoter_holding_pct"), None if g("insider_promoter_holding_pct") is None else
+                   g("insider_promoter_holding_pct") >= (15 if g("currency") == "USD" else 50)),
                   ("Market cap < Rs 15,000 cr", g("market_cap_cr"), None if g("market_cap_cr") is None else g("market_cap_cr") < 15_000),
                   ("Revenue CAGR >= 15%", g("revenue_cagr_pct"), None if g("revenue_cagr_pct") is None else g("revenue_cagr_pct") >= 15),
                   ("Average ROE >= 18%", round(_avg(roes), 1) if roes else None, None if not roes else _avg(roes) >= 18),
@@ -311,7 +316,7 @@ def lens_checklist(key: str, s: Dict[str, Any]) -> Dict[str, Any]:
         "cycle": [("Latest margin not far above its own average (no cyclical peak)", margins, (margins[0] <= _avg(margins) + 5) if len(margins) >= 2 else None),
                   ("Interest cover >= 4", g("interest_cover"), None if g("interest_cover") is None else g("interest_cover") >= 4),
                   ("EBITDA growing", g("ebitda_growth_pct"), None if g("ebitda_growth_pct") is None else g("ebitda_growth_pct") > 0)],
-        "devil": [("Liquid (>= Rs 1 cr/day)", g("avg_daily_traded_value_cr"), None if g("avg_daily_traded_value_cr") is None else g("avg_daily_traded_value_cr") >= 1),
+        "devil": [("Liquid (>= Rs 1 cr/day, or ~$1M/day for US)", g("avg_daily_traded_value_display"), None if g("avg_daily_traded_value_cr") is None else g("avg_daily_traded_value_cr") >= (8 if g("currency") == "USD" else 1)),
                   ("Not priced for perfection (implied growth < 25%)", g("implied_growth_reverse_dcf_pct"), None if g("implied_growth_reverse_dcf_pct") is None else g("implied_growth_reverse_dcf_pct") < 25),
                   ("Self-funding growth (FCF > 0)", g("fcf_yield_pct"), None if g("fcf_yield_pct") is None else g("fcf_yield_pct") > 0),
                   ("Not after a sharp run (6m < +40%)", g("return_6m_pct"), None if g("return_6m_pct") is None else g("return_6m_pct") < 40)],

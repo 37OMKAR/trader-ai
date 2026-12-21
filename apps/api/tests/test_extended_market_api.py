@@ -31,8 +31,12 @@ def test_stock_predictions_endpoint(client):
     data = response.json()
     assert data["symbol"] == "TCS"
     assert data["horizon"] == "5D"
-    assert data["direction"] in ["UP", "DOWN", "NEUTRAL"]
-    assert 0.0 <= data["probability"] <= 1.0
+    assert data["direction"] in ["OUTPERFORM", "UNDERPERFORM", "NEUTRAL", "NO_EDGE"]
+    assert 0.0 <= data["probability_outperform"] <= 1.0
+    card = data["model_card"]
+    assert card["test_samples"] > 0 and card["test_auc"] is not None
+    # simulated prices are a random walk: an honest model shows no edge
+    assert data["direction"] == "NO_EDGE" or card["test_auc"] >= 0.52
 
 
 def test_recent_predictions_list_endpoint(client):

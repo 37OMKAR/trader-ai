@@ -19,20 +19,18 @@ from apps.api.app.api.endpoints.derivatives import router as derivatives_router
 from apps.api.app.api.endpoints.strategies import router as strategies_router
 from apps.api.app.api.endpoints.paper_trading import router as paper_router
 from apps.api.app.api.endpoints.tournaments import router as tournament_router
-from apps.api.app.api.endpoints.evolution import router as evolution_router
 from apps.api.app.api.endpoints.research import router as research_router
 from apps.api.app.api.endpoints.agent_activity import router as agent_activity_router
 from apps.api.app.api.endpoints.alerts import router as alerts_router
 from apps.api.app.api.endpoints.portfolio_risk import router as portfolio_risk_router
-from apps.api.app.api.endpoints.tutor import router as tutor_router
-from apps.api.app.api.endpoints.voice import router as voice_router
-from apps.api.app.api.endpoints.skills import router as skills_router
 from apps.api.app.api.endpoints.telegram import router as telegram_router
 from apps.api.app.api.endpoints.brain import router as brain_router
 from apps.api.app.api.endpoints.sentinel import router as sentinel_router, sentinel
 from apps.api.app.api.endpoints.hermes import router as hermes_router
 from apps.api.app.api.endpoints.backtest_agency import router as backtest_agency_router
 from apps.api.app.api.endpoints.multibagger import router as multibagger_router
+from apps.api.app.api.endpoints.connections import router as connections_router
+from apps.api.app.api.endpoints.brains import router as brains_router
 from agents.llm_provider import LLMUnavailableError
 from packages.market_data.errors import MarketDataUnavailable
 from packages.market_data.factory import get_market_provider
@@ -166,20 +164,18 @@ app.include_router(derivatives_router, prefix=settings.API_V1_STR)
 app.include_router(strategies_router, prefix=settings.API_V1_STR)
 app.include_router(paper_router, prefix=settings.API_V1_STR)
 app.include_router(tournament_router, prefix=settings.API_V1_STR)
-app.include_router(evolution_router, prefix=settings.API_V1_STR)
 app.include_router(research_router, prefix=settings.API_V1_STR)
 app.include_router(agent_activity_router, prefix=settings.API_V1_STR)
 app.include_router(alerts_router, prefix=settings.API_V1_STR)
 app.include_router(portfolio_risk_router, prefix=settings.API_V1_STR)
-app.include_router(tutor_router, prefix=settings.API_V1_STR)
-app.include_router(voice_router, prefix=settings.API_V1_STR)
-app.include_router(skills_router, prefix=settings.API_V1_STR)
 app.include_router(telegram_router, prefix=settings.API_V1_STR)
 app.include_router(brain_router, prefix=settings.API_V1_STR)
 app.include_router(sentinel_router, prefix=settings.API_V1_STR)
 app.include_router(hermes_router, prefix=settings.API_V1_STR)
 app.include_router(backtest_agency_router, prefix=settings.API_V1_STR)
 app.include_router(multibagger_router, prefix=settings.API_V1_STR)
+app.include_router(connections_router, prefix=settings.API_V1_STR)
+app.include_router(brains_router, prefix=settings.API_V1_STR)
 
 
 @app.get("/")
@@ -195,6 +191,7 @@ async def root():
 
 
 @app.get("/healthz")
+@app.get("/api/v1/healthz")  # same-origin path for the web app's proxy
 async def healthz():
     from agents.llm_provider import LLMClient
     return {"api": "ok", "data_provider": market_provider.provider_name, "llm": LLMClient().status()}

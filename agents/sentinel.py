@@ -36,8 +36,49 @@ DEFAULTS: Dict[str, Any] = {
     "web_research": False,
     "daily_backtest_audit": True,
     "max_holding_days": 20,
+    # "scan": every cycle the whole-market scanner (large + mid + small caps) picks the committee's stocks;
+    # "watchlist": the committee reviews the fixed watchlist instead.
+    "universe_mode": "watchlist",
+    "scan_per_bucket": 1,
+    "day_trading": False,          # intraday desk (rule-based, no LLM tokens), squares off before the close
+    "weekend_multibagger": True,   # Saturday: India multibagger desk, Sunday: US (uses the idle token allowance)
+    "parallel_committees": 3,      # committees debating different stocks at the same time
+    "day_max_entries_per_stock": 1000,  # intraday re-entries allowed per stock per day (each needs a new signal)
+    "day_include_small_caps": True,     # intraday universe also covers the most liquid small caps
+    "day_ai_gate": True,                # LongCat Flash risk officer can veto each intraday signal
+    "daily_multibagger": True,          # multibagger desk after each market's close on trading days
 }
 PAPER_USER = "public"
+CASES_DIR = Path(os.getenv("CASES_DIR", "artifacts/committee"))
+LOG_PATH = Path(os.getenv("SENTINEL_LOG_PATH", "artifacts/memory/sentinel_log.jsonl"))
+
+
+def _save_case(r: Dict[str, Any], summary: Dict[str, Any]) -> None:
+    """Keep the committee's complete reasoning for a decision, so every trade can be audited later."""
+    try:
+        CASES_DIR.mkdir(parents=True, exist_ok=True)
+        case = {"summary": summary, **{k: r.get(k) for k in (
+            "decision_id", "symbol", "company_name", "timestamp", "quote", "market_regime", "news", "web_research",
+            "analyst_reports", "debate", "trade_proposal", "risk_committee", "risk_evaluation", "portfolio_decision",
+            "hermes_executive_briefing", "past_reflections")}}
+        case["brain"] = {k: v for k, v in (r.get("brain") or {}).items() if k != "agents"}
+        tmp = CASES_DIR / f"{r['decision_id']}.json.tmp"
+        tmp.write_text(json.dumps(case, default=str, indent=1), encoding="utf-8")
+        tmp.replace(CASES_DIR / f"{r['decision_id']}.json")
+    except Exception:  # noqa: BLE001 — never block trading on an archive write
+        logger.exception("could not save committee case")
+PAPER_USERS = {"IN": "public", "US": "public_us"}
+
+
+def _market_open(market: str, now: datetime) -> bool:
+    from packages.market_calendar.us_calendar import calendar_for
+    st, _ = calendar_for(market).get_session_status(now)
+    return st.value in ("OPEN", "SPECIAL_SESSION")
+
+
+def _mkt(sym: str) -> str:
+    from packages.market_data.universe import market_of
+    return market_of(sym)
 
 
 class Sentinel:
@@ -52,16 +93,32 @@ class Sentinel:
         self.state: Dict[str, Any] = {"last_cycle_at": None, "last_daily_at": None, "last_audit_at": None, "activity": "idle",
                                       "current_symbol": None, "runs": [], "log": []}
         self._task: Optional[asyncio.Task] = None
+        self._fast: Optional[asyncio.Task] = None
+        self._mb_task: Optional[asyncio.Task] = None
+        self._load_log()
         self._wake = asyncio.Event()
         self._load()
 
     # ── persistence ──────────────────────────────────────────────────────
+    def _load_log(self) -> None:
+        try:
+            if LOG_PATH.exists():
+                lines = LOG_PATH.read_text(encoding="utf-8").splitlines()[-2000:]
+                self.state["log"] = [json.loads(x) for x in lines if x.strip()]
+                if LOG_PATH.stat().st_size > 20_000_000:  # keep the file bounded
+                    LOG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            else:
+                LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError):
+            logger.warning("sentinel log unreadable; starting a fresh transcript")
+
     def _load(self) -> None:
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
                 self.config.update(saved.get("config", {}))
-                for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs"):
+                for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
+                          "weekend_mb", "eod_review"):
                     if k in saved.get("state", {}):
                         self.state[k] = saved["state"][k]
             except (ValueError, OSError):
@@ -70,7 +127,8 @@ class Sentinel:
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": self.config,
-                "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs")}}
+                "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
+                                                 "weekend_mb", "eod_review")}}
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
         tmp.replace(self.path)
@@ -81,8 +139,12 @@ class Sentinel:
         if self._task is None or self._task.done() or self._task.get_loop() is not loop:
             self._wake = asyncio.Event()
             self._task = asyncio.create_task(self._loop())
+        if self._fast is None or self._fast.done() or self._fast.get_loop() is not loop:
+            self._fast = asyncio.create_task(self._fast_loop())
 
     async def stop_background(self) -> None:
+        if self._fast:
+            self._fast.cancel()
         if self._task:
             self._task.cancel()
             try:
@@ -101,6 +163,23 @@ class Sentinel:
                     v = max(15, min(int(v), 24 * 60))
                 except (TypeError, ValueError):
                     raise ValueError("interval_minutes must be a whole number")
+            if k == "universe_mode" and v not in ("scan", "watchlist"):
+                raise ValueError("universe_mode must be 'scan' or 'watchlist'")
+            if k == "day_max_entries_per_stock":
+                try:
+                    v = max(1, min(int(v), 1000))
+                except (TypeError, ValueError):
+                    raise ValueError("day_max_entries_per_stock must be a whole number")
+            if k == "parallel_committees":
+                try:
+                    v = max(1, min(int(v), 6))
+                except (TypeError, ValueError):
+                    raise ValueError("parallel_committees must be a whole number")
+            if k == "scan_per_bucket":
+                try:
+                    v = max(1, min(int(v), 5))
+                except (TypeError, ValueError):
+                    raise ValueError("scan_per_bucket must be a whole number")
             if k == "max_holding_days":
                 try:
                     v = max(1, min(int(v), 120))
@@ -128,14 +207,20 @@ class Sentinel:
                 "last_cycle_at": self.state["last_cycle_at"], "next_cycle_at": next_at,
                 "last_daily_at": self.state["last_daily_at"], "last_audit_at": self.state.get("last_audit_at"),
                 "runs": self.state["runs"][-20:][::-1], "log": self.state["log"][-150:],
+                "multibagger_running": self.state.get("mb_running"),
                 "token_budget": __import__("agents.token_budget", fromlist=["status"]).status()}
 
     # ── internals ────────────────────────────────────────────────────────
     async def _log(self, ev: Dict[str, Any]) -> None:
         ev = {k: v for k, v in ev.items() if k != "data"}
         ev.setdefault("time", datetime.now(IST_TIMEZONE).isoformat())
+        try:  # the transcript survives restarts
+            with open(LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(ev, default=str) + "\n")
+        except OSError:
+            pass
         self.state["log"].append(ev)
-        self.state["log"] = self.state["log"][-400:]
+        self.state["log"] = self.state["log"][-2000:]
         if self.broadcast:
             try:
                 await self.broadcast({"event_type": "SENTINEL", **ev})
@@ -144,12 +229,15 @@ class Sentinel:
 
     def _due(self, now: datetime) -> bool:
         if self.state.pop("force", False):
+            self.state["forced_cycle"] = True
             return True
+        self.state["forced_cycle"] = False
         if not self.config["enabled"]:
             return False
         if self.config["market_hours_only"]:
-            st, _ = self.calendar.get_session_status(now)
-            if st.value not in ("OPEN", "SPECIAL_SESSION"):
+            markets = ({"IN", "US"} if self.config.get("universe_mode") == "scan"
+                       else {_mkt(s) for s in self.config["watchlist"]} or {"IN"})
+            if not any(_market_open(m, now) for m in markets):
                 return False
         last = self.state["last_cycle_at"]
         if not last:
@@ -163,11 +251,12 @@ class Sentinel:
                 now = datetime.now(IST_TIMEZONE)
                 if self._due(now):
                     await self._cycle(now)
-                if self.config["enabled"] and self.config["auto_paper_trade"]:
-                    await self._manage_positions(now)
                 if self.config["enabled"]:
                     await self._run_jobs(now)
                     await self._daily_audit(now)
+                    await self._eod_review(now)
+                    if not (self._mb_task and not self._mb_task.done()):
+                        self._mb_task = asyncio.create_task(self._weekend_multibagger(now))
                 self._wake.clear()
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=60)
@@ -202,54 +291,247 @@ class Sentinel:
             self._save()
 
         from agents import token_budget
-        for sym in list(self.config["watchlist"]):
-            try:
-                token_budget.check()
-            except token_budget.BudgetExhausted as exc:
-                await self._log({"agent": "Sentinel", "stage": "budget", "kind": "error", "message": str(exc)})
-                break
-            self.state["activity"] = f"committee on {sym}"
-            self.state["current_symbol"] = sym
-            started = datetime.now(IST_TIMEZONE).isoformat()
+        forced = self.state.get("forced_cycle", False)
+        symbols = (await self._scan_targets(now, forced) if self.config.get("universe_mode") == "scan"
+                   else list(self.config["watchlist"]))
+        may_skip_hours = forced and not self.config["auto_paper_trade"]
+        # Each stock only during its own market's hours (NSE or NYSE). A forced "run now" may analyse a
+        # closed market, but never while paper trading is on: orders must fill at live prices only.
+        todo = [s for s in symbols
+                if not (self.config["market_hours_only"] and not may_skip_hours and not _market_open(_mkt(s), now))]
+        sem = asyncio.Semaphore(max(1, int(self.config.get("parallel_committees", 3))))
+        working: List[str] = []
+        stop = {"budget": False}
 
-            async def on_event(ev: Dict[str, Any], _sym=sym) -> None:
-                await self._log({**ev, "symbol": _sym})
+        async def one(sym: str) -> None:
+            async with sem:
+                if stop["budget"]:
+                    return
+                try:
+                    token_budget.check()
+                except token_budget.BudgetExhausted as exc:
+                    if not stop["budget"]:
+                        stop["budget"] = True
+                        await self._log({"agent": "Sentinel", "stage": "budget", "kind": "error", "message": str(exc)})
+                    return
+                working.append(sym)
+                self.state["activity"] = f"committee on {', '.join(working)}"
+                self.state["current_symbol"] = sym
+                started = datetime.now(IST_TIMEZONE).isoformat()
 
-            try:
-                r = await self.hermes.execute_supervisory_workflow(
-                    sym, conduct_web_research=self.config["web_research"],
-                    execute_paper=self.config["auto_paper_trade"], on_event=on_event)
-                t, pm = r["trade_proposal"], r["portfolio_decision"]
-                summary = {"symbol": sym, "started_at": started, "decision_id": r["decision_id"],
-                           "action": t["action"], "entry_price": t["entry_price"], "stop_loss": t.get("stop_loss"),
-                           "target_1": t.get("target_1"), "confidence": t.get("confidence"),
-                           "pm_decision": pm["decision"], "paper": (pm.get("paper_execution") or {}).get("status"),
-                           "memo": pm.get("executive_memo", "")[:400]}
-                self.state["runs"].append(summary)
-                self.state["runs"] = self.state["runs"][-100:]
-                self._save()
-                if pm["decision"] == "APPROVE" and t["action"] in ("BUY", "SELL") and self.config["telegram_alerts"]:
-                    await self._telegram(summary)
-            except Exception as exc:  # noqa: BLE001
-                await self._log({"agent": "Sentinel", "stage": "error", "kind": "error", "symbol": sym,
-                                 "message": f"{sym}: {exc}"[:300]})
+                async def on_event(ev: Dict[str, Any], _sym=sym) -> None:
+                    await self._log({**ev, "symbol": _sym})
+
+                try:
+                    r = await self.hermes.execute_supervisory_workflow(
+                        sym, conduct_web_research=self.config["web_research"],
+                        execute_paper=self.config["auto_paper_trade"], on_event=on_event)
+                    t, pm = r["trade_proposal"], r["portfolio_decision"]
+                    summary = {"symbol": sym, "started_at": started, "decision_id": r["decision_id"],
+                               "action": t["action"], "entry_price": t["entry_price"], "stop_loss": t.get("stop_loss"),
+                               "target_1": t.get("target_1"), "confidence": t.get("confidence"),
+                               "pm_decision": pm["decision"], "paper": (pm.get("paper_execution") or {}).get("status"),
+                               "memo": pm.get("executive_memo", "")[:400]}
+                    self.state["runs"].append(summary)
+                    self.state["runs"] = self.state["runs"][-100:]
+                    self._save()
+                    _save_case(r, summary)
+                    if summary["paper"]:
+                        await self._log({"agent": "Execution Desk", "stage": "order", "symbol": sym,
+                                         "message": f"Paper order {summary['paper']}: {t['action']} {sym.replace('.US', '')} at "
+                                                    f"{t['entry_price']}, stop {t.get('stop_loss')}, target {t.get('target_1')}."})
+                    if pm["decision"] == "APPROVE" and t["action"] in ("BUY", "SELL") and self.config["telegram_alerts"]:
+                        await self._telegram(summary)
+                except Exception as exc:  # noqa: BLE001
+                    await self._log({"agent": "Sentinel", "stage": "error", "kind": "error", "symbol": sym,
+                                     "message": f"{sym}: {exc}"[:300]})
+                finally:
+                    if sym in working:
+                        working.remove(sym)
+                    self.state["activity"] = f"committee on {', '.join(working)}" if working else "idle"
+
+        if todo:
+            await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "sentinel",
+                             "message": f"Convening {len(todo)} committee(s), {min(len(todo), int(self.config.get('parallel_committees', 3)))} at a time: "
+                                        f"{', '.join(s.replace('.US', '') for s in todo)}."})
+        await asyncio.gather(*(one(s) for s in todo))
         self.state["activity"] = "idle"
         self.state["current_symbol"] = None
         await self._log({"agent": "Sentinel", "stage": "sentinel",
                          "message": f"Cycle complete. Next in {self.config['interval_minutes']} min."})
 
+    async def _fast_loop(self) -> None:
+        """Every minute, independent of the (slow) committee cycle: swing-fund exits at stop/target/time,
+        and the intraday desk (entries on each 5-minute bar, exits every minute, square-off before the close)."""
+        from packages.market_calendar.us_calendar import calendar_for
+        while True:
+            try:
+                now = datetime.now(IST_TIMEZONE)
+                if self.config["enabled"] and self.config["auto_paper_trade"]:
+                    await self._manage_positions(now)
+                if self.config["enabled"] and self.config.get("day_trading"):
+                    from services.daytrading import desk as desk_mod
+                    from services.daytrading.desk import get_desk
+                    desk_mod.MAX_ENTRIES_PER_STOCK = int(self.config.get("day_max_entries_per_stock", 2))
+                    desk_mod.INCLUDE_SMALL = bool(self.config.get("day_include_small_caps", False))
+                    desk_mod.AI_GATE = bool(self.config.get("day_ai_gate", True))
+                    desk = get_desk()
+                    for market in ("IN", "US"):
+                        if not _market_open(market, now):
+                            continue
+                        cal = calendar_for(market)
+                        to_close = (cal.get_next_market_close(now) - now).total_seconds() / 60
+                        await desk.tick(market, now, to_close, self._log)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — keep the fast loop alive
+                logger.exception("sentinel fast loop failed")
+                await self._log({"agent": "Sentinel", "stage": "error", "kind": "error", "message": f"fast loop: {exc}"[:300]})
+            await asyncio.sleep(60)
+
+    async def _eod_review(self, now: datetime) -> None:
+        """After each market's close, Hermes reviews the day's intraday and swing results in one LLM call
+        and sends the note to Telegram. One call per market per day."""
+        from packages.market_calendar.us_calendar import calendar_for
+        done = self.state.setdefault("eod_review", {})
+        for market in ("IN", "US"):
+            cal = calendar_for(market)
+            local = now.astimezone(cal.tz)
+            day = local.date().isoformat()
+            if done.get(market) == day or not cal.is_trading_day(local.date()):
+                continue
+            close = cal.get_next_market_close(local.replace(hour=0, minute=0))
+            if local < close + timedelta(minutes=5) or local > close + timedelta(hours=6):
+                continue
+            done[market] = day
+            self._save()
+            try:
+                from agents import token_budget
+                from agents.llm_provider import LLMClient
+                from services.daytrading.desk import get_desk
+                token_budget.check()
+                d = get_desk().status()[market]
+                today = next((x for x in d["days"] if x["date"] == day), None)
+                swing = [r for r in self.state["runs"] if (r.get("started_at") or "")[:10] == now.date().isoformat()]
+                facts = {"market": market, "date": day, "intraday_today": today,
+                         "intraday_trades_today": [t for t in d["recent_trades"] if (t.get("entry_time") or "")[:10] == day],
+                         "intraday_since_start": {k: d[k] for k in ("equity", "total_realized", "return_pct", "trades", "win_rate_pct")},
+                         "committee_decisions_today": swing[-12:]}
+                note = await LLMClient().generate(
+                    "You are Hermes, chief of an AI paper-trading firm. Write the end-of-day review for the owner: "
+                    "6-10 short lines, numbers first, what worked, what lost money and why, and one concrete change to test "
+                    "tomorrow. Use only the facts given. Paper money; not investment advice.",
+                    json.dumps(facts, default=str)[:12000], temperature=0.3, agent="Hermes (Chief Supervisor)")
+                await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "eod",
+                                 "message": f"{'India' if market == 'IN' else 'US'} end-of-day review: {note}"[:2000]})
+                if self.config["telegram_alerts"]:
+                    from services.notification_connectors.telegram_connector import TelegramConnector
+                    await TelegramConnector().send_message(f"Hermes EOD ({market} {day})\n{note}"[:3500])
+            except Exception as exc:  # noqa: BLE001
+                await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "eod", "kind": "error",
+                                 "message": f"end-of-day review failed: {exc}"[:300]})
+
+    async def _weekend_multibagger(self, now: datetime) -> None:
+        """Multibagger desk on a schedule, using the daily free LongCat credit:
+        weekdays: India after 16:00 IST; US after its close (03:00-08:00 IST, Tue-Sat);
+        weekends: Saturday India, Sunday US (if not already run that day)."""
+        wd = now.weekday()
+        market = None
+        if self.config.get("daily_multibagger"):
+            if wd < 5 and now.hour >= 16 and self.calendar.is_trading_day(now.date()):
+                market = "IN"
+            elif 1 <= wd <= 5 and 3 <= now.hour < 8:
+                market = "US"
+        if market is None and self.config.get("weekend_multibagger") and now.hour >= 9:
+            market = "IN" if wd == 5 else "US" if wd == 6 else None
+        if not market:
+            return
+        done = self.state.setdefault("weekend_mb", {})
+        if done.get(market) == now.date().isoformat():
+            return
+        done[market] = now.date().isoformat()
+        self._save()
+        from agents import token_budget
+        from agents.multibagger.agency import MultibaggerAgency
+        try:
+            token_budget.check()
+        except token_budget.BudgetExhausted as exc:
+            await self._log({"agent": "Multibagger Desk", "stage": "multibagger", "kind": "error", "message": str(exc)})
+            return
+        self.state["mb_running"] = market
+        await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "multibagger",
+                         "message": f"Scheduled routine: starting the 12-analyst Multibagger desk on the {'Indian' if market == 'IN' else 'US'} small/mid-cap universe."})
+
+        async def ev(e: Dict[str, Any]) -> None:
+            if e.get("kind") in ("error",) or e.get("stage") in ("funnel", "decision", "done"):
+                await self._log({**{k: v for k, v in e.items() if k != "data"}, "agent": e.get("agent", "Multibagger Desk")})
+        try:
+            r = await MultibaggerAgency().run(None, 3, ev, market=market)
+            picks = ", ".join(f"{p['symbol'].replace('.US', '')} {p['decision'].get('verdict')}" for p in r.get("picks", []))
+            await self._log({"agent": "Multibagger Desk", "stage": "multibagger", "message": f"Multibagger scan done: {picks or 'no picks'}."})
+        except Exception as exc:  # noqa: BLE001
+            await self._log({"agent": "Multibagger Desk", "stage": "multibagger", "kind": "error", "message": f"{exc}"[:300]})
+        finally:
+            self.state["mb_running"] = None
+
+    async def _scan_targets(self, now: datetime, forced: bool) -> list:
+        """Whole-market mode: scan every open market and send the best large/mid/small-cap candidates
+        (not held, not reviewed in the last 24 h) to the committee."""
+        from agents import scanner
+        from services.paper_trading.registry import get_account
+        reviewed = self.state.setdefault("reviewed", {})
+        cutoff = now - timedelta(hours=24)
+        for k in [k for k, t in reviewed.items() if datetime.fromisoformat(t) < cutoff]:
+            reviewed.pop(k, None)
+        out = []
+        for market in ("IN", "US"):
+            if not _market_open(market, now) and not (forced and not self.config["auto_paper_trade"]):
+                continue
+            self.state["activity"] = f"scanning the {'NSE' if market == 'IN' else 'US'} market"
+            await self._log({"agent": "Market Scanner", "stage": "scan", "kind": "thinking",
+                             "message": f"Screening every {'NIFTY 100 / Midcap 150 / Smallcap 250' if market == 'IN' else 'S&P 500 / 400 / 600'} stock…"})
+            try:
+                res = await scanner.scan(market)
+            except Exception as exc:  # noqa: BLE001
+                await self._log({"agent": "Market Scanner", "stage": "scan", "kind": "error",
+                                 "message": f"{market} scan failed: {exc}"[:300]})
+                continue
+            try:
+                held = set(get_account(PAPER_USERS[market]).positions)
+            except RuntimeError:  # locked account file — the exit manager reports it
+                held = set()
+            picks = scanner.pick(res, int(self.config.get("scan_per_bucket", 1)), held | set(reviewed))
+            f = res["funnel"]
+            names = "; ".join(f"{p['symbol'].replace('.US', '')} ({p['bucket']}-cap, score {p.get('score')}, "
+                              f"12-1m {p['mom_12_1'] * 100:+.0f}%)" for p in picks) or "none"
+            await self._log({"agent": "Market Scanner", "stage": "scan",
+                             "message": f"{f['universe']} stocks, {f['universe'] - f['no_data'] - f['illiquid_or_short']} liquid, "
+                                        f"{f['candidates']} in an uptrend ({res['seconds']}s). To the committee: {names}."})
+            for p in picks:
+                reviewed[p["symbol"]] = now.isoformat()
+                out.append(p["symbol"])
+        self._save()
+        return out
+
     async def _manage_positions(self, now: datetime) -> None:
         """Autopilot exits: every minute in market hours, close paper positions that hit their stop or
         target at the live price, or have been held longer than max_holding_days."""
-        st, _ = self.calendar.get_session_status(now)
-        if st.value not in ("OPEN", "SPECIAL_SESSION"):
-            return
         from packages.market_data.factory import get_market_provider
         from services.paper_trading.registry import get_account
-        acc = get_account(PAPER_USER)
+        for market, user in PAPER_USERS.items():
+            if not _market_open(market, now):
+                continue
+            try:
+                acc = get_account(user)
+            except RuntimeError as exc:  # locked account file: say so, don't trade it
+                await self._log({"agent": "Autopilot", "stage": "exit", "kind": "error", "message": str(exc)[:300]})
+                continue
+            await self._manage_account(acc, now, get_market_provider())
+
+    async def _manage_account(self, acc, now: datetime, provider) -> None:
         for sym, pos in list(acc.positions.items()):
             try:
-                px = (await get_market_provider().get_quote(sym)).last_price
+                px = (await provider.get_quote(sym)).last_price
                 self.state.setdefault("quote_misses", {}).pop(sym, None)
             except Exception as exc:  # noqa: BLE001 — never skip a stop check silently
                 misses = self.state.setdefault("quote_misses", {})

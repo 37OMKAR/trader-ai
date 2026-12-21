@@ -38,17 +38,23 @@ def _dump(x):
 
 
 async def build(symbol: str, include_news: bool = True) -> Dict[str, Any]:
+    from packages.market_data.universe import MARKETS, market_of
     provider = get_market_provider()
     sym = normalize_symbol(symbol)
     is_index = index_definition(sym) is not None
+    mkt = market_of(sym)
+    M = MARKETS[mkt]
+
+    async def _no_flows():
+        return {"unavailable": "FII/DII flows are an India-only dataset"}
 
     quote, candles, bench, indices, breadth, fii, macro = await asyncio.gather(
         _safe(provider.get_quote(sym), "quote"),
         _safe(provider.get_history(sym, timeframe="1D", limit=260), "price history"),
-        _safe(provider.get_history("NIFTY 50", timeframe="1D", limit=260), "NIFTY history"),
-        _safe(provider.get_index_quotes(), "index quotes"),
-        _safe(provider.get_market_breadth(), "market breadth"),
-        _safe(provider.get_fii_dii_activity(), "FII/DII flows"),
+        _safe(provider.get_history(M["benchmark"], timeframe="1D", limit=260), f"{M['benchmark']} history"),
+        _safe(provider.get_index_quotes(mkt), "index quotes"),
+        _safe(provider.get_market_breadth(mkt), "market breadth"),
+        _safe(provider.get_fii_dii_activity(), "FII/DII flows") if mkt == "IN" else _no_flows(),
         _safe(intel.get_macro_snapshot(), "macro snapshot"),
     )
     if isinstance(quote, dict) and "unavailable" in quote:
@@ -64,16 +70,19 @@ async def build(symbol: str, include_news: bool = True) -> Dict[str, Any]:
 
     vix_value = None
     if isinstance(indices, list):
-        vix = next((i for i in indices if "VIX" in i.symbol), None)
+        vix = next((i for i in indices if i.symbol == M["vix"]), None)
         vix_value = vix.current_value if vix else None
 
     meta = stock_info(sym) or {}
     return {
+        "_candles": candle_list,  # raw bars for the Chart Reader's image; never sent to a model as text
         "symbol": sym,
         "is_index": is_index,
         "company_name": meta.get("name") or (fundamentals.get("company_name") if isinstance(fundamentals, dict) else None) or sym,
         "sector": meta.get("sector") or (fundamentals.get("sector") if isinstance(fundamentals, dict) else None),
         "data_mode": "SIMULATED_TEST_DATA" if is_simulated() else "LIVE",
+        "market_code": mkt, "market_name": M["name"], "currency": M["currency"], "currency_symbol": M["symbol"],
+        "benchmark": M["benchmark"],
         "provider": provider.provider_name,
         "quote": _dump(quote),
         "technicals": tech,
@@ -83,7 +92,8 @@ async def build(symbol: str, include_news: bool = True) -> Dict[str, Any]:
             "indices": _dump(indices),
             "breadth": _dump(breadth),
             "fii_dii": _dump(fii),
-            "india_vix": vix_value,
+            "india_vix": vix_value,  # the market's volatility index (India VIX or CBOE VIX); key kept for compatibility
+            "volatility_index": {"name": M["vix"], "value": vix_value},
         },
         "macro": macro,
     }

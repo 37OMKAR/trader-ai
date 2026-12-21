@@ -33,7 +33,7 @@ class MarketDataProvider(ABC):
         pass
 
     @abstractmethod
-    async def get_index_quotes(self) -> List[IndexQuote]:
+    async def get_index_quotes(self, market: str = "IN") -> List[IndexQuote]:
         """Fetch quotes for key Indian indices (NIFTY 50, SENSEX, BANK NIFTY, FINNIFTY, INDIA VIX)."""
         pass
 
@@ -50,7 +50,7 @@ class MarketDataProvider(ABC):
         pass
 
     @abstractmethod
-    async def get_market_breadth(self) -> MarketBreadth:
+    async def get_market_breadth(self, market: str = "IN") -> MarketBreadth:
         """Fetch current market advance-decline statistics."""
         pass
 
@@ -60,11 +60,11 @@ class MarketDataProvider(ABC):
         pass
 
     @abstractmethod
-    async def get_sector_performance(self) -> List[SectorPerformance]:
+    async def get_sector_performance(self, market: str = "IN") -> List[SectorPerformance]:
         """Fetch real-time performance of key NIFTY sectors."""
         pass
 
     @abstractmethod
-    async def get_symbols(self, query: Optional[str] = None, limit: int = 50) -> List[SymbolInfo]:
+    async def get_symbols(self, query: Optional[str] = None, limit: int = 50, market: str = "IN") -> List[SymbolInfo]:
         """Search or list symbols in the active trading universe."""
         pass

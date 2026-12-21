@@ -4,7 +4,7 @@ Unit tests for Black-Scholes Greeks and Option Chain Engine.
 
 import pytest
 from packages.derivatives_engine.greeks import BlackScholesGreeks
-from packages.derivatives_engine.option_chain import OptionChainEngine
+from packages.derivatives_engine.option_chain import parse_nse_option_chain
 
 
 def test_black_scholes_greeks_call_and_put():
@@ -26,16 +26,12 @@ def test_black_scholes_greeks_call_and_put():
     assert ce["vega"] > 0
 
 
-def test_option_chain_generation():
-    engine = OptionChainEngine()
-    chain = engine.generate_option_chain("NIFTY 50", 24530.0, num_strikes=11)
-
-    assert chain["symbol"] == "NIFTY 50"
-    assert chain["atm_strike"] == 24550
-    assert chain["pcr_oi"] > 0
-    assert len(chain["strikes"]) == 11
-    assert any(s["is_atm"] for s in chain["strikes"])
-    
-    first_strike = chain["strikes"][0]
-    assert "call" in first_strike and "put" in first_strike
-    assert first_strike["call"]["delta"] is not None
+def test_parse_real_nse_payload_shape():
+    """Parser on the shape NSE returns (fixture from conftest), not a synthetic generator."""
+    from conftest import _nse_chain_payload
+    chain = parse_nse_option_chain("NIFTY", _nse_chain_payload(), num_strikes=11)
+    assert chain["spot_price"] == 24512.3 and chain["atm_strike"] == 24500
+    assert len(chain["strikes"]) == 11 and any(s["is_atm"] for s in chain["strikes"])
+    assert chain["pcr_oi"] > 0 and chain["max_pain"] is not None
+    leg = chain["strikes"][5]["call"]
+    assert leg["change_pct"] == 2.1 and leg["delta"] is not None   # NSE's own pChange, not invented

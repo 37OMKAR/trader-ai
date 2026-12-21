@@ -22,7 +22,7 @@ SCHEMA = """{
 class TechnicalAnalystAgent(BaseAgent):
     name = "Technical Analyst"
     role = ("Institutional technical analyst for NSE stocks and indices. Read trend (moving-average stack), "
-            "momentum (RSI, MACD), volatility (ATR) and relative strength vs NIFTY. Support/resistance must be "
+            "momentum (RSI, MACD), volatility (ATR) and relative strength vs the market benchmark (NIFTY 50 or S&P 500). Support/resistance must be "
             "derived from the swing highs/lows, moving averages and look-back highs/lows in DATA.")
 
     async def analyze(self, symbol: str, data_room: Dict[str, Any]) -> Dict[str, Any]:
@@ -33,7 +33,7 @@ class TechnicalAnalystAgent(BaseAgent):
                     "indicators": tech, "summary": "Price history unavailable — no technical read.",
                     "data_source": "unavailable", "samples_used": 0}
         out = await self.think(
-            f"Read the technical setup for {symbol}. Last price ₹{last}.",
+            f"Read the technical setup for {symbol}. Last price {data_room.get('currency_symbol', '₹')}{last}. Benchmark: {data_room.get('benchmark', 'NIFTY 50')}.",
             {"technicals": tech, "quote": data_room["quote"]}, SCHEMA, symbol=symbol,
         )
         sup = [float(x) for x in out.get("support_levels", []) if isinstance(x, (int, float)) and 0 < x < last * 1.0001]

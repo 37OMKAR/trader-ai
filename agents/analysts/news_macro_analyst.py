@@ -20,7 +20,7 @@ SCHEMA = """{
 
 class NewsMacroAnalystAgent(BaseAgent):
     name = "News & Macro Analyst"
-    role = ("Macro and cross-asset strategist covering India. Interpret bond yields, crude, the rupee, the dollar, "
+    role = ("Macro and cross-asset strategist covering India and the US (the DATA says which market). Interpret bond yields, crude, the rupee, the dollar, "
             "global equities, India VIX, FII/DII cash flows and market breadth, and explain what they mean for the "
             "given stock's sector. Do not quote RBI policy or GDP figures unless they appear in DATA.")
 

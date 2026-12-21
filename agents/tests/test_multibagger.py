@@ -342,3 +342,35 @@ def test_thin_data_never_outranks_full_data():            # audit N1
     t = factors.composite(thin)
     assert t["yartseva"]["score"] is None                # missing FCF yield: no Yartseva score
     assert t["insufficient"] or (t["score"] or 0) <= full["score"]
+
+
+def test_us_snapshot_converts_size_and_flags_liquidity():
+    inc, bal, cf = statements()
+    c, h, l, v = prices()
+    s = build_snapshot("TEST.US", {"marketCap": 500e6 * 1e7 / 1e7, "financialCurrency": "USD", "currency": "USD"},
+                       inc, bal, cf, c, h, l, v, fx_to_inr=85.0)
+    assert s["currency"] == "USD" and s["market_cap_display"].startswith("$")
+    assert s["market_cap_cr"] == round(500e6 * 85 / 1e7, 0)        # compared with Indian bands in INR
+    with pytest.raises(InsufficientData):                          # no FX -> refuse, never guess
+        build_snapshot("TEST.US", {"marketCap": 5e8, "financialCurrency": "USD", "currency": "USD"},
+                       inc, bal, cf, c, h, l, v)
+
+
+@pytest.mark.anyio
+async def test_us_universe_parser(monkeypatch, tmp_path):
+    import httpx
+    import agents.multibagger.universe as uni
+    monkeypatch.setattr(uni, "US_CACHE", tmp_path / "u.json")
+    tick = lambda i: "".join(chr(65 + (i // 26 ** k) % 26) for k in range(3))  # noqa: E731  AAA, BAA, ...
+    rows = "".join(f'<tr>\n<td><a href="x">{tick(i)}</a></td>\n<td><a href="y">Company {i}</a></td></tr>' for i in range(400))
+    html = f"<table>{rows}</table>"
+
+    class C:
+        def __init__(self, *a, **k): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url):
+            return httpx.Response(200, text=html, request=httpx.Request("GET", url))
+    monkeypatch.setattr(httpx, "AsyncClient", C)
+    stocks, src = await uni.fetch_us_universe()
+    assert len(stocks) >= 300 and stocks[0]["symbol"] == "AAA.US" and "Wikipedia" in src

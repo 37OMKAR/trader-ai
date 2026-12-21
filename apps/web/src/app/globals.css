@@ -1,118 +1,48 @@
+/* Schibsted Grotesk (SIL Open Font License, see /fonts/SchibstedGrotesk-OFL.txt), served locally */
+@font-face {
+  font-family: 'Schibsted Grotesk Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 900;
+  src: url(/fonts/schibsted-grotesk-latin-ext-wght-normal.woff2) format('woff2-variations');
+  unicode-range: U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF;
+}
+@font-face {
+  font-family: 'Schibsted Grotesk Variable';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 900;
+  src: url(/fonts/schibsted-grotesk-latin-wght-normal.woff2) format('woff2-variations');
+  unicode-range: U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
-  :root {
-    --background: 222 47% 5%;
-    --foreground: 210 40% 98%;
-  }
-
-  body {
-    background-color: #06090e;
-    color: #f1f5f9;
-    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-    overflow-x: hidden;
-  }
+  /* this typeface widens commas in tabular mode, so figures stay proportional and right-aligned */
+  body { @apply bg-paper text-ink font-sans text-base antialiased; }
+  h1, h2, h3 { @apply text-ink; letter-spacing: -0.01em; }
+  :focus-visible { outline: 2px solid #2547D0; outline-offset: 2px; border-radius: 4px; }
+  ::selection { background: #C9D4FA; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 }
 
-/* Custom Scrollbar for Institutional Terminal Density */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: #090d16;
-}
-
-::-webkit-scrollbar-thumb {
-  background: #1e293b;
-  border-radius: 3px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #334155;
-}
-
-/* Institutional Terminal Background Grid */
-.terminal-grid {
-  background-image: 
-    linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
-  background-size: 32px 32px;
-}
-
-/* Glassmorphic Panel Class */
-.terminal-card {
-  background: rgba(14, 19, 31, 0.85);
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 8px;
-  box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.5);
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
-}
-
-.terminal-card:hover {
-  border-color: rgba(255, 255, 255, 0.14);
-}
-
-/* Live Tick Flashing Effects */
-@keyframes flashGreen {
-  0% { background-color: rgba(0, 255, 157, 0.25); }
-  100% { background-color: transparent; }
-}
-
-@keyframes flashRed {
-  0% { background-color: rgba(255, 59, 92, 0.25); }
-  100% { background-color: transparent; }
-}
-
-.tick-flash-up {
-  animation: flashGreen 0.8s ease-out;
-}
-
-.tick-flash-down {
-  animation: flashRed 0.8s ease-out;
-}
-
-/* Number Display Monospace */
-.num-mono {
-  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-feature-settings: "tnum" 1, "zero" 1;
-}
-
-/* Pulsing session indicator */
-@keyframes pulseGlow {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.15); opacity: 0.6; }
-}
-
-.pulse-active {
-  animation: pulseGlow 2s infinite ease-in-out;
-}
-
-/* Native <select> normalization — the previous dark-theme styling let the
-   user-agent default line-height clip the option text at its midline on
-   every form (RELIANCE, MARKET ORDER, Price Above, …). Force a predictable
-   box: suppress the native chevron, give it room, and draw a custom chevron. */
-select {
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
-  line-height: 1.5;
-  padding-right: 2.25rem;
-  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.75rem center;
-  background-size: 12px;
-}
-
-select::-ms-expand {
-  display: none;
-}
-
-select option {
-  background-color: #090d16;
-  color: #f1f5f9;
+@layer components {
+  .panel { @apply bg-surface border border-rule rounded-md; }
+  .panel-pad { @apply p-5; }
+  .panel-title { @apply text-sm font-semibold text-ink; }
+  .hint { @apply text-xs text-muted; }
+  .btn { @apply inline-flex items-center gap-1.5 rounded px-3.5 py-2 text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed; }
+  .btn-primary { @apply btn bg-lapis text-white hover:bg-lapis-deep; }
+  .btn-quiet { @apply btn bg-surface text-ink border border-rule hover:border-lapis hover:text-lapis; }
+  .btn-danger { @apply btn bg-surface text-loss border border-loss/40 hover:bg-loss-soft; }
+  .field { @apply w-full rounded border border-rule bg-sunk px-3 py-2 text-sm text-ink placeholder:text-faint focus:border-lapis focus:bg-surface focus:outline-none; }
+  .tbl { @apply w-full text-sm; }
+  .tbl th { @apply text-left text-xs font-medium text-muted py-2 pr-4 border-b border-rule whitespace-nowrap; }
+  .tbl td { @apply py-2 pr-4 border-b border-rule/70 align-top; }
+  .tbl tbody tr:hover { @apply bg-sunk; }
+  .num { @apply text-right; }
+  .chip { @apply inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium; }
 }

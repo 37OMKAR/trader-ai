@@ -71,6 +71,86 @@ MACRO_TICKERS: Dict[str, str] = {
     "nifty_50": "^NSEI",
 }
 
+# ── United States ────────────────────────────────────────────────────────────────────────────────
+# US stocks are written with a ".US" suffix inside the platform (e.g. "AAPL.US") so they can never collide with
+# an NSE symbol; to_yahoo() strips it. Indices use plain display names.
+US_EQUITY_UNIVERSE: List[Dict] = [
+    {"symbol": "AAPL.US", "name": "Apple Inc.", "sector": "Technology"},
+    {"symbol": "MSFT.US", "name": "Microsoft Corp.", "sector": "Technology"},
+    {"symbol": "NVDA.US", "name": "NVIDIA Corp.", "sector": "Technology"},
+    {"symbol": "AVGO.US", "name": "Broadcom Inc.", "sector": "Technology"},
+    {"symbol": "ORCL.US", "name": "Oracle Corp.", "sector": "Technology"},
+    {"symbol": "AMD.US", "name": "Advanced Micro Devices", "sector": "Technology"},
+    {"symbol": "GOOGL.US", "name": "Alphabet Inc. (A)", "sector": "Communication"},
+    {"symbol": "META.US", "name": "Meta Platforms", "sector": "Communication"},
+    {"symbol": "NFLX.US", "name": "Netflix Inc.", "sector": "Communication"},
+    {"symbol": "AMZN.US", "name": "Amazon.com Inc.", "sector": "Consumer Discretionary"},
+    {"symbol": "TSLA.US", "name": "Tesla Inc.", "sector": "Consumer Discretionary"},
+    {"symbol": "HD.US", "name": "Home Depot", "sector": "Consumer Discretionary"},
+    {"symbol": "COST.US", "name": "Costco Wholesale", "sector": "Consumer Staples"},
+    {"symbol": "WMT.US", "name": "Walmart Inc.", "sector": "Consumer Staples"},
+    {"symbol": "PG.US", "name": "Procter & Gamble", "sector": "Consumer Staples"},
+    {"symbol": "JPM.US", "name": "JPMorgan Chase", "sector": "Financials"},
+    {"symbol": "V.US", "name": "Visa Inc.", "sector": "Financials"},
+    {"symbol": "MA.US", "name": "Mastercard", "sector": "Financials"},
+    {"symbol": "BAC.US", "name": "Bank of America", "sector": "Financials"},
+    {"symbol": "BRK-B.US", "name": "Berkshire Hathaway (B)", "sector": "Financials"},
+    {"symbol": "LLY.US", "name": "Eli Lilly", "sector": "Health Care"},
+    {"symbol": "UNH.US", "name": "UnitedHealth Group", "sector": "Health Care"},
+    {"symbol": "JNJ.US", "name": "Johnson & Johnson", "sector": "Health Care"},
+    {"symbol": "XOM.US", "name": "Exxon Mobil", "sector": "Energy"},
+    {"symbol": "CVX.US", "name": "Chevron Corp.", "sector": "Energy"},
+    {"symbol": "CAT.US", "name": "Caterpillar Inc.", "sector": "Industrials"},
+    {"symbol": "GE.US", "name": "GE Aerospace", "sector": "Industrials"},
+    {"symbol": "LIN.US", "name": "Linde plc", "sector": "Materials"},
+    {"symbol": "NEE.US", "name": "NextEra Energy", "sector": "Utilities"},
+    {"symbol": "PLD.US", "name": "Prologis", "sector": "Real Estate"},
+]
+
+US_INDEX_DEFINITIONS: List[Dict[str, str]] = [
+    {"symbol": "S&P 500", "name": "S&P 500", "yahoo": "^GSPC"},
+    {"symbol": "NASDAQ 100", "name": "NASDAQ 100", "yahoo": "^NDX"},
+    {"symbol": "DOW JONES", "name": "Dow Jones Industrial Average", "yahoo": "^DJI"},
+    {"symbol": "RUSSELL 2000", "name": "Russell 2000 (small caps)", "yahoo": "^RUT"},
+    {"symbol": "CBOE VIX", "name": "CBOE Volatility Index", "yahoo": "^VIX"},
+]
+
+# Sector performance via the Select Sector SPDR ETFs (the standard US sector proxies).
+US_SECTOR_DEFINITIONS: List[Dict[str, str]] = [
+    {"sector_name": "Technology (XLK)", "yahoo": "XLK", "sector": "Technology"},
+    {"sector_name": "Communication (XLC)", "yahoo": "XLC", "sector": "Communication"},
+    {"sector_name": "Consumer Discr. (XLY)", "yahoo": "XLY", "sector": "Consumer Discretionary"},
+    {"sector_name": "Consumer Staples (XLP)", "yahoo": "XLP", "sector": "Consumer Staples"},
+    {"sector_name": "Financials (XLF)", "yahoo": "XLF", "sector": "Financials"},
+    {"sector_name": "Health Care (XLV)", "yahoo": "XLV", "sector": "Health Care"},
+    {"sector_name": "Energy (XLE)", "yahoo": "XLE", "sector": "Energy"},
+    {"sector_name": "Industrials (XLI)", "yahoo": "XLI", "sector": "Industrials"},
+    {"sector_name": "Materials (XLB)", "yahoo": "XLB", "sector": "Materials"},
+    {"sector_name": "Utilities (XLU)", "yahoo": "XLU", "sector": "Utilities"},
+    {"sector_name": "Real Estate (XLRE)", "yahoo": "XLRE", "sector": "Real Estate"},
+]
+
+MARKETS = {
+    "IN": {"name": "India (NSE/BSE)", "currency": "INR", "symbol": "₹", "benchmark": "NIFTY 50", "vix": "INDIA VIX",
+           "tz": "Asia/Kolkata"},
+    "US": {"name": "United States (NYSE/Nasdaq)", "currency": "USD", "symbol": "$", "benchmark": "S&P 500",
+           "vix": "CBOE VIX", "tz": "America/New_York"},
+}
+
+
+def market_of(symbol: str) -> str:
+    s = (symbol or "").upper().strip()
+    if s.endswith(".US") or any(d["symbol"] == s for d in US_INDEX_DEFINITIONS):
+        return "US"
+    return "IN"
+
+
+def us_symbol(ticker: str) -> str:
+    """'aapl' -> 'AAPL.US' (Yahoo uses '-' for share classes, e.g. BRK-B)."""
+    t = (ticker or "").upper().strip().replace(".", "-")
+    return t if t.endswith(".US") else f"{t}.US"
+
+
 _ALIASES = {
     "NIFTY": "NIFTY 50",
     "NIFTY50": "NIFTY 50",
@@ -86,6 +166,8 @@ _ALIASES = {
 
 def normalize_symbol(symbol: str) -> str:
     s = (symbol or "").upper().strip()
+    if s.endswith(".US"):
+        return s
     s = s.replace(".NS", "").replace(".BO", "")
     if s.startswith("^"):
         s = s[1:]
@@ -94,18 +176,20 @@ def normalize_symbol(symbol: str) -> str:
 
 def index_definition(symbol: str) -> Optional[Dict[str, str]]:
     s = normalize_symbol(symbol)
-    return next((d for d in INDEX_DEFINITIONS if d["symbol"] == s), None)
+    return next((d for d in INDEX_DEFINITIONS + US_INDEX_DEFINITIONS if d["symbol"] == s), None)
 
 
 def stock_info(symbol: str) -> Optional[Dict]:
     s = normalize_symbol(symbol)
-    return next((d for d in INDIAN_EQUITY_UNIVERSE if d["symbol"] == s), None)
+    return next((d for d in INDIAN_EQUITY_UNIVERSE + US_EQUITY_UNIVERSE if d["symbol"] == s), None)
 
 
 def to_yahoo(symbol: str) -> str:
     raw = (symbol or "").upper().strip()
     if raw.startswith("^") or raw.endswith("=X") or raw.endswith("=F") or raw.endswith(".NS") or raw.endswith(".BO"):
         return raw
+    if raw.endswith(".US"):
+        return raw[:-3]
     idx = index_definition(raw)
     if idx:
         return idx["yahoo"]

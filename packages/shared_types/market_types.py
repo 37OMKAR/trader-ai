@@ -14,6 +14,7 @@ class Exchange(str, Enum):
     NSE = "NSE"
     BSE = "BSE"
     MCX = "MCX"
+    US = "US"
 
 
 class InstrumentType(str, Enum):

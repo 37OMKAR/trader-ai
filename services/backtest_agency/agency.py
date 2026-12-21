@@ -210,35 +210,44 @@ class BacktestAgency:
 
     # ── ML prediction registry ───────────────────────────────────────────
     async def score_predictions(self) -> Dict[str, Any]:
-        try:
-            from services.prediction_engine.registry import PredictionRegistry
-            preds = await PredictionRegistry.get_recent_predictions(limit=5000)
-        except Exception as exc:  # noqa: BLE001
-            return {"unavailable": str(exc)}
+        """Grade the signal model's logged calls: did the stock beat its benchmark over the horizon,
+        measured from the close of the signal day (the features used that close)."""
+        from packages.market_data.universe import MARKETS
+        path = Path("artifacts/predictions/log.jsonl")
+        if not path.exists():
+            return {}
+        preds = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                preds.append(json.loads(line))
+            except ValueError:
+                continue
         seen, uniq = set(), []
-        for p in preds:  # one prediction per symbol/horizon/day (the dashboard re-requests them)
-            key = (p["symbol"], p["horizon"], (p["generated_at"] or "")[:10])
-            if key not in seen and p.get("generated_at"):
+        for p in preds:  # one per symbol/horizon/signal day (the dashboard re-requests them)
+            key = (p["symbol"], p["horizon"], p["as_of"])
+            if key not in seen:
                 seen.add(key)
                 uniq.append(p)
         res: Dict[str, Dict[str, Any]] = {}
         for p in uniq:
             h = {"1D": 1, "5D": 5, "20D": 20}.get(p["horizon"], 5)
-            d = _DIRECTION.get(p["direction"], 0)
-            bars = await self._history(p["symbol"])
-            t0 = datetime.fromisoformat(p["generated_at"]).replace(tzinfo=None)
-            t0 = IST_TIMEZONE.localize(t0 + timedelta(hours=5, minutes=30))  # stored as UTC naive
-            before = [b for b in bars if _bar_date(b) <= t0.date()]
-            after = [b for b in bars if _bar_date(b) > t0.date()]
-            r = res.setdefault(p["horizon"], {"predictions": 0, "graded": 0, "hits": 0, "neutral": 0})
-            r["predictions"] += 1
+            r = res.setdefault(f"{p.get('market', 'IN')} {p['horizon']}", {"signals": 0, "graded": 0, "hits": 0, "no_edge_or_neutral": 0})
+            r["signals"] += 1
+            d = {"OUTPERFORM": 1, "UNDERPERFORM": -1}.get(p["direction"], 0)
             if d == 0:
-                r["neutral"] += 1
+                r["no_edge_or_neutral"] += 1
                 continue
-            if before and len(after) >= h:
-                ret = after[h - 1].close / before[-1].close - 1
+            bars = await self._history(p["symbol"])
+            bench = await self._history(MARKETS[p.get("market", "IN")]["benchmark"])
+            day = datetime.fromisoformat(p["as_of"]).date() if "T" in p["as_of"] else datetime.strptime(p["as_of"], "%Y-%m-%d").date()
+            sb = [b for b in bars if _bar_date(b) <= day]
+            sa = [b for b in bars if _bar_date(b) > day]
+            bb = [b for b in bench if _bar_date(b) <= day]
+            ba = [b for b in bench if _bar_date(b) > day]
+            if sb and bb and len(sa) >= h and len(ba) >= h:
+                excess = (sa[h - 1].close / sb[-1].close) - (ba[h - 1].close / bb[-1].close)
                 r["graded"] += 1
-                r["hits"] += int(_sign(ret) == d)
+                r["hits"] += int(_sign(excess) == d)
         for r in res.values():
             r["hit_rate_pct"] = round(r["hits"] / r["graded"] * 100, 1) if r["graded"] else None
         return res
@@ -342,8 +351,10 @@ class BacktestAgency:
         rows, lens = [], {}
         for pk in picks:
             t0 = _ist(pk["picked_at"])
+            from packages.market_data.universe import MARKETS, market_of
+            bench_name = MARKETS[pk.get("market") or market_of(pk["symbol"])]["benchmark"]
             bars = await self._history_since(pk["symbol"], t0 - timedelta(days=7))
-            nb_all = await self._history_since("NIFTY 50", t0 - timedelta(days=7))
+            nb_all = await self._history_since(bench_name, t0 - timedelta(days=7))
             age_days = (now - t0).days
             after = [b for b in (bars or []) if _bar_date(b) > t0.date()]
             if not after:
@@ -381,9 +392,12 @@ class BacktestAgency:
         for r in rows:
             first.setdefault((r["symbol"], r.get("verdict")), r)
         # assumed losses are compared with NIFTY from the pick date to today, so they count against hit rates
-        nifty_all = await self._history_since("NIFTY 50", now - timedelta(days=4000)) if any(
-            r["status"] == "NO_TRADING_ASSUMED_LOSS" for r in first.values()) else None
+        from packages.market_data.universe import MARKETS as _M, market_of as _mo
         for r in first.values():
+            nifty_all = None
+            if r["status"] == "NO_TRADING_ASSUMED_LOSS":
+                nifty_all = await self._history_since(_M[r.get("market") or _mo(r["symbol"])]["benchmark"],
+                                                      now - timedelta(days=4000))
             if r["status"] == "NO_TRADING_ASSUMED_LOSS" and nifty_all:
                 d0 = _ist(r["picked_at"]).date()
                 nb = [b for b in nifty_all if _bar_date(b) > d0]
@@ -478,10 +492,10 @@ class BacktestAgency:
         for agent, s in r["agent_scorecard"].items():
             lines.append(f"| {agent} | {s['views']} | {v(s['5d']['hit_rate_pct'])} ({s['5d']['graded']}) | "
                          f"{v(s['20d']['hit_rate_pct'])} ({s['20d']['graded']}) |")
-        if isinstance(r["ml_predictions"], dict) and "unavailable" not in r["ml_predictions"]:
-            lines += ["", "## ML prediction model", "| Horizon | Predictions | Graded | Hit % |", "|---|---|---|---|"]
+        if isinstance(r["ml_predictions"], dict) and r["ml_predictions"] and "unavailable" not in r["ml_predictions"]:
+            lines += ["", "## Signal model (beat-the-benchmark calls)", "| Market & horizon | Signals | Graded | Hit % |", "|---|---|---|---|"]
             for h, s in r["ml_predictions"].items():
-                lines.append(f"| {h} | {s['predictions']} | {s['graded']} | {v(s['hit_rate_pct'])} |")
+                lines.append(f"| {h} | {s['signals']} | {s['graded']} | {v(s['hit_rate_pct'])} |")
         if m["calibration"]:
             lines += ["", "## Calibration (trader confidence vs actual win rate)"]
             lines += [f"- confidence {k}: {x['win_rate_pct']}% wins over {x['trades']} trades" for k, x in m["calibration"].items()]

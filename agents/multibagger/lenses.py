@@ -22,11 +22,11 @@ LENSES = [
                  "products, customers), insider ownership, and whether it is still under-followed by institutions."),
     },
     {
-        "key": "india", "name": "India Multibagger Specialist", "inspired_by": "the publicly described approach of Indian market investors such as Rakesh Jhunjhunwala and Radhakishan Damani",
-        "role": ("Judge the stock as a long-term Indian compounder: does it ride India's structural themes (consumption, "
+        "key": "india", "name": "Home-Market Compounder Specialist", "inspired_by": "the publicly described approach of Rakesh Jhunjhunwala and Radhakishan Damani (India) and founder-led compounder investing (US)",
+        "role": ("Judge the stock as a long-term compounder in its HOME market. India: structural themes (consumption, "
                  "formalisation, manufacturing/PLI, infrastructure, financialisation, defence indigenisation, energy "
-                 "transition)? Promoter quality and skin in the game, capital allocation, execution in Indian conditions, "
-                 "small market cap relative to the size of the opportunity."),
+                 "transition), promoter quality and skin in the game. US: founder/insider ownership, capital allocation, "
+                 "secular demand, small size versus the size of the opportunity. Execution in local conditions."),
     },
     {
         "key": "first_principles", "name": "First-Principles Disruption Analyst", "inspired_by": "Elon Musk's publicly described first-principles thinking",

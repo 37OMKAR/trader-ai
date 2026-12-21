@@ -220,9 +220,19 @@ def _share_change(vals: List[Optional[float]]) -> Optional[float]:
 CAPITAL_MARKET_INDUSTRIES = ("capital markets", "financial data", "stock exchange", "asset management")
 
 
+def _money(v: Optional[float], ccy: str) -> Optional[str]:
+    if v is None:
+        return None
+    if ccy == "INR":
+        return f"₹{v / 1e7:,.0f} cr"
+    return f"${v / 1e9:,.2f}B" if v >= 1e9 else f"${v / 1e6:,.0f}M"
+
+
 def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List[float],
                    highs: List[float], lows: List[float], volumes: List[float],
-                   splits: Optional[Dict[Any, float]] = None) -> Dict[str, Any]:
+                   splits: Optional[Dict[Any, float]] = None, fx_to_inr: Optional[float] = None) -> Dict[str, Any]:
+    """Size fields ending in _cr are in INR crore. For US (USD) stocks they are converted at the live USD/INR
+    rate (fx_to_inr) so one set of size bands applies to both markets; display fields show the local currency."""
     """Pure function: statements + prices in, metrics out. Raises InsufficientData if the core is missing."""
     fin_ccy, px_ccy = info.get("financialCurrency"), info.get("currency")
     if fin_ccy and px_ccy and fin_ccy != px_ccy:
@@ -272,6 +282,12 @@ def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List
     if len(closes) < 120:
         raise InsufficientData(f"{symbol}: fewer than 120 days of prices")
 
+    ccy = (info.get("financialCurrency") or info.get("currency") or ("USD" if symbol.upper().endswith(".US") else "INR")).upper()
+    fx = 1.0 if ccy == "INR" else fx_to_inr
+    if ccy not in ("INR", "USD"):
+        raise InsufficientData(f"{symbol}: unsupported currency {ccy}")
+    if ccy == "USD" and not fx:
+        raise InsufficientData(f"{symbol}: no USD/INR rate to compare size with Indian bands")
     price = closes[-1]
     shares_now = _f(info.get("sharesOutstanding")) or _at(y["shares"], 0)
     mcap = _f(info.get("marketCap")) or (price * shares_now if shares_now else None)
@@ -298,7 +314,7 @@ def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List
     hi12, lo12 = max(highs[-252:]), min(lows[-252:])
     rng = (price - lo12) / (hi12 - lo12) * 100 if hi12 > lo12 else None
     tv = [c * v for c, v in zip(closes[-60:], volumes[-60:]) if v]
-    adtv_cr = round(sum(tv) / len(tv) / 1e7, 2) if tv else None
+    adtv_cr = round(sum(tv) / len(tv) * (fx or 1.0) / 1e7, 2) if tv else None
     fcf_for_dcf = (sum(fcf_vals[:3]) / len(fcf_vals[:3])) if fcf_vals else None
 
     snap = {
@@ -309,8 +325,10 @@ def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List
         "years_of_statements": years,
         "fiscal_years": [str(c)[:10] for c in list(getattr(inc, "columns", []))[:years]],
         "price": round(price, 2),
-        "market_cap_cr": round(mcap / 1e7, 0) if mcap else None,
-        "revenue_cr": round(rev0 / 1e7, 1) if rev0 else None,
+        "currency": ccy, "fx_to_inr": fx if ccy != "INR" else None,
+        "market_cap_cr": round(mcap * fx / 1e7, 0) if mcap else None,
+        "revenue_cr": round(rev0 * fx / 1e7, 1) if rev0 else None,
+        "market_cap_display": _money(mcap, ccy), "revenue_display": _money(rev0, ccy),
         # Value (Yartseva: FCF yield is the strongest multibagger predictor; B/M second)
         "fcf_yield_pct": _ratio(_at(y["fcf"], 0), mcap, pct=True, nd=2) if not financial else None,
         "fcf_yield_3y_avg_pct": _ratio(fcf_for_dcf, mcap, pct=True, nd=2) if (fcf_vals and not financial) else None,
@@ -357,6 +375,7 @@ def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List
         "return_6m_pct": round((price / closes[-min(126, len(closes))] - 1) * 100, 1),
         "return_12m_pct": round((price / closes[-min(252, len(closes))] - 1) * 100, 1),
         "avg_daily_traded_value_cr": adtv_cr,
+        "avg_daily_traded_value_display": _money(sum(tv) / len(tv), ccy) if tv else None,
         "data_source": "Yahoo Finance annual statements + daily prices",
     }
     for k, v in snap.items():
@@ -364,8 +383,31 @@ def build_snapshot(symbol: str, info: Dict[str, Any], inc, bal, cf, closes: List
             raise InsufficientData(f"{symbol}: non-finite value in {k}")
     snap["content_hash"] = hashlib.sha256(json.dumps({k: v for k, v in snap.items() if k not in (
         "price", "position_in_12m_range_pct", "return_3m_pct", "return_6m_pct", "return_12m_pct",
-        "avg_daily_traded_value_cr", "market_cap_cr")}, sort_keys=True, default=str).encode()).hexdigest()[:20]
+        "avg_daily_traded_value_cr", "market_cap_cr", "avg_daily_traded_value_display", "market_cap_display",
+        "fx_to_inr")}, sort_keys=True, default=str).encode()).hexdigest()[:20]
     return snap
+
+
+_FX: Dict[str, Any] = {}
+
+
+async def usd_inr() -> Optional[float]:
+    """Live USD/INR (cached 1 hour)."""
+    import time as _t
+    if _FX.get("at") and _t.time() - _FX["at"] < 3600:
+        return _FX["v"]
+    import yfinance as yf
+
+    def _get():
+        return yf.Ticker("INR=X").fast_info.last_price
+    try:
+        v = float(await asyncio.to_thread(_get))
+        if 50 < v < 200:
+            _FX.update(v=v, at=_t.time())
+            return v
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 
 async def fetch_snapshot(symbol: str) -> Dict[str, Any]:
@@ -389,5 +431,6 @@ async def fetch_snapshot(symbol: str) -> Dict[str, Any]:
     if hist is None or hist.empty:
         raise InsufficientData(f"{symbol}: no price history on Yahoo")
     hist = hist.dropna(subset=["Close", "High", "Low"])  # today's partial bar is often NaN
+    fx = await usd_inr() if symbol.upper().endswith(".US") else None
     return build_snapshot(symbol, info, inc, bal, cf, hist["Close"].tolist(), hist["High"].tolist(),
-                          hist["Low"].tolist(), hist["Volume"].tolist(), splits=splits)
+                          hist["Low"].tolist(), hist["Volume"].tolist(), splits=splits, fx_to_inr=fx)

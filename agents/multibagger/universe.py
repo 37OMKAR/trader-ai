@@ -47,8 +47,59 @@ INDEX_LISTS = [  # smallest first: SQGLP and Yartseva both favour small size
 CACHE = Path(os.getenv("MULTIBAGGER_DIR", "artifacts/multibagger")) / "universe_cache.json"
 
 
-async def fetch_universe() -> Tuple[List[Dict[str, str]], str]:
+US_INDEX_PAGES = [  # Wikipedia keeps the current S&P constituent tables
+    ("S&P SMALLCAP 600", "https://en.wikipedia.org/wiki/List_of_S%26P_600_companies"),
+    ("S&P MIDCAP 400", "https://en.wikipedia.org/wiki/List_of_S%26P_400_companies"),
+]
+US_STARTER = ["CELH", "AXON", "DUOL", "APP", "ELF", "CRWD", "ONON", "HIMS", "TOST", "CAVA", "IOT", "PLTR", "SOFI",
+              "RKLB", "ASTS", "IONQ", "OKLO", "SMCI", "VRT", "ANET", "DECK", "WING", "TMDX", "GCT", "POWL", "CRDO"]
+US_CACHE = Path(os.getenv("MULTIBAGGER_DIR", "artifacts/multibagger")) / "universe_us_cache.json"
+
+
+async def fetch_us_universe() -> Tuple[List[Dict[str, str]], str]:
+    """S&P SmallCap 600 + MidCap 400 constituents (Wikipedia tables). Cached 7 days; complete downloads only."""
+    import re
+    if US_CACHE.exists() and time.time() - US_CACHE.stat().st_mtime < 7 * 86400:
+        d = json.loads(US_CACHE.read_text(encoding="utf-8"))
+        return d["stocks"], d["source"] + " (cached)"
+    import httpx
+    from packages.market_data.universe import us_symbol
+    stocks: Dict[str, Dict[str, str]] = {}
+    got = []
+    row = re.compile(r"<tr>\s*<td[^>]*>\s*(?:<a[^>]*>)?([A-Z][A-Z.\-]{0,6})(?:</a>)?\s*</td>\s*<td[^>]*>\s*(?:<a[^>]*>)?([^<]{2,80})", re.S)
+    async with httpx.AsyncClient(timeout=30, headers={"User-Agent": "Mozilla/5.0 (research; trader-pro)"},
+                                 follow_redirects=True) as c:
+        for name, url in US_INDEX_PAGES:
+            try:
+                r = await c.get(url)
+                r.raise_for_status()
+                found = 0
+                for tick, comp in row.findall(r.text):
+                    sym = us_symbol(tick)
+                    if sym not in stocks:
+                        stocks[sym] = {"symbol": sym, "name": comp.strip(), "industry": "", "index": name}
+                        found += 1
+                if found < 50:
+                    raise ValueError(f"only {found} rows parsed")
+                got.append(f"{name} ({found})")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("US index list %s failed: %s", name, str(exc)[:120])
+    if len(stocks) >= 300:
+        src = "Wikipedia S&P constituent tables: " + ", ".join(got)
+        if len(got) == len(US_INDEX_PAGES):
+            US_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            US_CACHE.write_text(json.dumps({"stocks": list(stocks.values()), "source": src}), encoding="utf-8")
+        else:
+            src += " — PARTIAL"
+        return list(stocks.values()), src
+    return ([{"symbol": us_symbol(t), "name": "", "industry": "", "index": "US starter list"} for t in US_STARTER],
+            "built-in US starter list (could not download the S&P 600/400 constituent tables)")
+
+
+async def fetch_universe(market: str = "IN") -> Tuple[List[Dict[str, str]], str]:
     """Returns ([{symbol, name, industry, index}], source). Cached 7 days. Falls back to the starter list."""
+    if (market or "IN").upper() == "US":
+        return await fetch_us_universe()
     if CACHE.exists() and time.time() - CACHE.stat().st_mtime < 7 * 86400:
         d = json.loads(CACHE.read_text(encoding="utf-8"))
         return d["stocks"], d["source"] + " (cached)"

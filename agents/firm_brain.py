@@ -29,10 +29,10 @@ from packages.market_calendar.calendar import IST_TIMEZONE
 
 FIRM_NAME = os.getenv("FIRM_NAME", "Trader Pro Capital")
 
-FIRM_CHARTER = f"""You are part of {FIRM_NAME}, an AI research and paper-trading firm focused on Indian markets (NSE/BSE, NIFTY, SENSEX, F&O).
+FIRM_CHARTER = f"""You are part of {FIRM_NAME}, an AI research and paper-trading firm covering Indian markets (NSE/BSE, NIFTY, SENSEX, F&O) and US markets (NYSE/Nasdaq, S&P 500, Nasdaq 100).
 House rules every agent follows:
 1. Use ONLY the numbers given to you in DATA. Never invent prices, ratios, flows, dates, news or statistics. If something is missing, say it is missing and lower your confidence.
-2. Prices are in Indian Rupees (₹). Flows are in ₹ crore.
+2. Prices are in the stock's own currency: Indian Rupees (₹) for NSE/BSE, US Dollars ($) for US stocks (symbols ending ".US"); the DATA states which. Indian flows are in ₹ crore. Compare a stock with ITS market's benchmark (NIFTY 50 or S&P 500).
 3. Be specific and decisive, but honest about uncertainty. Prefer "insufficient evidence" over a confident guess.
 4. Capital preservation comes first: every trade idea needs a stop-loss and a reason it could fail.
 5. Learn from the firm's memory: if a past lesson applies, say how it changes your view.
@@ -216,7 +216,7 @@ class FirmMemory:
         ds = self.decisions(symbol, limit=3) if symbol else []
         if ds:
             parts.append("Recent committee decisions on this symbol:\n" + "\n".join(
-                f"- {d.get('recorded_at', '')[:10]}: {d.get('action')} @ ₹{d.get('entry_price')} "
+                f"- {d.get('recorded_at', '')[:10]}: {d.get('action')} @ {'$' if str(d.get('symbol', '')).endswith('.US') else '₹'}{d.get('entry_price')} "
                 f"(confidence {d.get('confidence')}) {('→ ' + str(d['review'].get('alpha_vs_nifty_pct')) + '% alpha') if d.get('review') else ''}"
                 for d in ds))
         return "\n\n".join(parts) if parts else "No firm memory yet — this is a fresh start."

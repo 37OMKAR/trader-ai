@@ -193,8 +193,9 @@ class HermesStore:
 # Tools
 # ─────────────────────────────────────────────────────────────────────────────
 TOOL_DOCS = """
-market_overview()                              live indices, breadth, sectors, FII/DII, macro, regime
-quote(symbol)                                  live quote for an NSE stock or index
+SYMBOLS: Indian stocks are NSE codes (RELIANCE, TCS). US stocks end in ".US" (AAPL.US, NVDA.US, BRK-B.US).
+market_overview(market)                        live indices, breadth, sectors, flows (IN), macro, regime; market "IN" or "US"
+quote(symbol)                                  live quote for an Indian or US stock or index
 technicals(symbol)                             indicators from 1y of live daily candles
 fundamentals(symbol)                           valuation/quality/growth from company data
 news(symbol)                                   latest headlines
@@ -209,7 +210,12 @@ list_tasks() / cancel_task(job_id)
 memory_write(target, text, mode)               target: memory|user ; mode: append|replace (files are small, keep them curated)
 skill_manage(op, name, description, body)      op: create|update|delete|view|list — save HOW you solved a recurring task
 session_search(query)                          recall past conversations
-multibagger_report()                           latest Multibagger Agency picks (10-lens analysis, honest odds)
+web_search(query, news)                        live Google results via Decodo (news=true for the news tab); cite the urls
+autopilot_status()                             the always-on fund: on/off, mode, last decisions, both paper accounts
+autopilot(on, mode, interval_minutes, per_bucket, watchlist, web_research, day_trading)  switch the whole firm on/off (swing fund + intraday desk); mode "scan" = whole market (large+mid+small caps), "watchlist" = fixed list
+market_scan(market)                            screen every large/mid/small-cap stock now (no LLM tokens) -> best candidates per size bucket
+run_multibagger(market, top_n)                 start the 12-analyst Multibagger desk on market IN|US (background; check multibagger_report later)
+multibagger_report()                           latest Multibagger Agency picks (12-lens analysis, honest odds)
 backtest_report(run_new)                       independent agency's audit of every firm call (hit rates, alpha, per-agent scorecard)
 delegate_task(tasks)                           tasks: [{"goal": str, "context": str}] up to 5, run in parallel by isolated subagents
 """
@@ -322,6 +328,12 @@ Never invent numbers: get them from tools. Paper orders only (simulated money)."
         sym = str(a.get("symbol", "")).upper().strip()
 
         if name == "market_overview":
+            if str(a.get("market", "IN")).upper() == "US":
+                from services.regime_engine.trend_regime import compute_regime
+                return {"market": "US", "indices": _dump(await p.get_index_quotes("US")),
+                        "sectors": _dump(await p.get_sector_performance("US")),
+                        "breadth": _dump(await p.get_market_breadth("US")),
+                        "regime": _dump(await compute_regime(p, "US"))}
             from agents.company_brain import get_company_brain
             snap = await get_company_brain().market_snapshot()
             return snap
@@ -329,7 +341,9 @@ Never invent numbers: get them from tools. Paper orders only (simulated money)."
             return _dump(await p.get_quote(sym))
         if name == "technicals":
             from agents import indicators
-            return indicators.compute(await p.get_history(sym, "1D", limit=260), await p.get_history("NIFTY 50", "1D", limit=260))
+            from packages.market_data.universe import MARKETS, market_of
+            return indicators.compute(await p.get_history(sym, "1D", limit=260),
+                                      await p.get_history(MARKETS[market_of(sym)]["benchmark"], "1D", limit=260))
         if name == "fundamentals":
             return await intel.get_fundamentals(sym)
         if name == "news":
@@ -355,20 +369,69 @@ Never invent numbers: get them from tools. Paper orders only (simulated money)."
                     "memo": r["hermes_executive_briefing"][:1500]}
         if name == "paper_portfolio":
             from services.paper_trading.registry import get_account
-            acc = get_account("public")
-            quotes = {}
-            for s in acc.positions:
-                try:
-                    quotes[s] = (await p.get_quote(s)).last_price
-                except Exception:  # noqa: BLE001
-                    pass
-            return acc.get_portfolio_summary(current_quotes=quotes)
+            out = {}
+            for label, user in (("india_inr", "public"), ("us_usd", "public_us")):
+                acc = get_account(user)
+                quotes = {}
+                for s in acc.positions:
+                    try:
+                        quotes[s] = (await p.get_quote(s)).last_price
+                    except Exception:  # noqa: BLE001
+                        pass
+                out[label] = acc.get_portfolio_summary(current_quotes=quotes)
+            return out
+        if name == "web_search":
+            from agents import web_research
+            if not web_research.configured():
+                return {"error": "no web search key set (add DECODO_API_KEY to .env)"}
+            res = await web_research.web_search(str(a.get("query", ""))[:300], 8, news=bool(a.get("news")))
+            return {"provider": web_research.provider_name(), "results": res} if res else {"results": [], "note": "search returned nothing"}
+        if name in ("autopilot", "autopilot_status", "market_scan"):
+            from apps.api.app.api.endpoints.sentinel import sentinel
+            if name == "autopilot_status":
+                from services.daytrading.desk import get_desk
+                st = sentinel.status()
+                dt = {m: {k: v for k, v in d.items() if k in ("equity", "total_realized", "return_pct", "trades", "win_rate_pct", "open")}
+                      | {"today": (d["days"] or [None])[-1]} for m, d in get_desk().status().items()}
+                return {"config": st["config"], "activity": st["activity"], "last_cycle_at": st["last_cycle_at"],
+                        "next_cycle_at": st["next_cycle_at"], "recent_decisions": st["runs"][-10:],
+                        "token_budget": st.get("token_budget"), "day_trading_desk": dt}
+            if name == "market_scan":
+                from agents import scanner
+                m = str(a.get("market", "IN")).upper()
+                res = scanner.summary(await scanner.scan(m))
+                return {k: res[k] for k in ("market", "scanned_at", "funnel", "source")} | {
+                    "top": {b: [{k: r[k] for k in ("symbol", "name", "score", "price", "mom_12_1", "rel_3m", "near_high")}
+                                for r in rows[:6]] for b, rows in res["top"].items()}}
+            if not a.get("on", True):
+                return sentinel.update_config({"enabled": False, "auto_paper_trade": False})
+            ch = {"enabled": True, "auto_paper_trade": True, "market_hours_only": True,
+                  "day_trading": bool(a.get("day_trading", True))}
+            if a.get("mode"):
+                ch["universe_mode"] = str(a["mode"])
+            if a.get("interval_minutes"):
+                ch["interval_minutes"] = a["interval_minutes"]
+            if a.get("per_bucket"):
+                ch["scan_per_bucket"] = a["per_bucket"]
+            if a.get("watchlist"):
+                ch["watchlist"] = a["watchlist"]
+            if "web_research" in a:
+                ch["web_research"] = bool(a["web_research"])
+            out = sentinel.update_config(ch)
+            sentinel.run_now()
+            return {"config": out["config"], "note": "autopilot on; a cycle starts now"}
+        if name == "run_multibagger":
+            from apps.api.app.api.endpoints.multibagger import ScanRequest, scan as mb_scan
+            try:
+                return await mb_scan(ScanRequest(market=str(a.get("market", "IN")).upper(), top_n=int(a.get("top_n", 3))))
+            except Exception as exc:  # noqa: BLE001 — e.g. 409 already running, 429 budget
+                return {"error": getattr(exc, "detail", str(exc))}
         if name == "paper_order":
             if os.getenv("HERMES_ALLOW_PAPER_ORDERS", "on").lower() == "off":
                 return {"error": "paper orders by the agent are switched off (HERMES_ALLOW_PAPER_ORDERS=off)"}
             from services.paper_trading.registry import get_account
             q = await p.get_quote(sym)
-            return get_account("public").place_order(symbol=sym, action=str(a.get("action", "")).upper(),
+            return get_account("public_us" if sym.endswith(".US") else "public").place_order(symbol=sym, action=str(a.get("action", "")).upper(),
                                                      quantity=int(a.get("quantity", 0)), market_price=q.last_price)
         if name == "set_alert":
             from apps.api.app.api.endpoints.alerts import engine

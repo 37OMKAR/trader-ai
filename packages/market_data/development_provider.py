@@ -158,7 +158,7 @@ class DevelopmentMarketDataProvider(MarketDataProvider):
             provider=self.provider_name,
         )
 
-    async def get_index_quotes(self) -> List[IndexQuote]:
+    async def get_index_quotes(self, market: str = "IN") -> List[IndexQuote]:
         """Fetch quotes for all primary benchmark Indian indices."""
         results: List[IndexQuote] = []
         for idx in INDIAN_INDICES:
@@ -271,7 +271,7 @@ class DevelopmentMarketDataProvider(MarketDataProvider):
 
         return candles
 
-    async def get_market_breadth(self) -> MarketBreadth:
+    async def get_market_breadth(self, market: str = "IN") -> MarketBreadth:
         """Generate realistic market breadth statistics."""
         adv = random.randint(1320, 1680)
         dec = random.randint(750, 1100)
@@ -317,7 +317,7 @@ class DevelopmentMarketDataProvider(MarketDataProvider):
             timestamp=datetime.now(IST_TIMEZONE),
         )
 
-    async def get_sector_performance(self) -> List[SectorPerformance]:
+    async def get_sector_performance(self, market: str = "IN") -> List[SectorPerformance]:
         """Fetch sector performance metrics."""
         results: List[SectorPerformance] = []
         for sec in SECTORS_DATA:
@@ -338,7 +338,7 @@ class DevelopmentMarketDataProvider(MarketDataProvider):
             )
         return results
 
-    async def get_symbols(self, query: Optional[str] = None, limit: int = 50) -> List[SymbolInfo]:
+    async def get_symbols(self, query: Optional[str] = None, limit: int = 50, market: str = "IN") -> List[SymbolInfo]:
         """Search symbol universe."""
         results: List[SymbolInfo] = []
         for stock in INDIAN_EQUITY_UNIVERSE:

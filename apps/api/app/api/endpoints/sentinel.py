@@ -4,7 +4,7 @@ Market AI — Hermes Sentinel endpoints (always-on autonomous mode).
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from agents.company_brain import get_company_brain
@@ -28,6 +28,15 @@ class SentinelConfig(BaseModel):
     web_research: Optional[bool] = None
     daily_backtest_audit: Optional[bool] = None
     max_holding_days: Optional[int] = None
+    universe_mode: Optional[str] = None
+    scan_per_bucket: Optional[int] = None
+    day_trading: Optional[bool] = None
+    weekend_multibagger: Optional[bool] = None
+    parallel_committees: Optional[int] = None
+    day_max_entries_per_stock: Optional[int] = None
+    day_include_small_caps: Optional[bool] = None
+    day_ai_gate: Optional[bool] = None
+    daily_multibagger: Optional[bool] = None
 
 
 @router.get("/status")
@@ -50,6 +59,9 @@ async def run_now():
 class AutopilotRequest(BaseModel):
     on: bool = True
     watchlist: Optional[List[str]] = None
+    interval_minutes: Optional[int] = None
+    universe_mode: Optional[str] = None      # "scan" (whole market, all caps) or "watchlist"
+    scan_per_bucket: Optional[int] = None
 
 
 @router.post("/autopilot", dependencies=[Depends(require_api_key)])
@@ -57,10 +69,146 @@ async def autopilot(req: AutopilotRequest):
     """One switch for the fully autonomous paper fund: committee cycles on the watchlist, paper orders on
     approval, automatic stop/target/time exits, daily house view, reflection and independent audit."""
     if not req.on:
-        return sentinel.update_config({"enabled": False, "auto_paper_trade": False})
-    changes = {"enabled": True, "auto_paper_trade": True, "daily_backtest_audit": True, "market_hours_only": True}
+        return sentinel.update_config({"enabled": False, "auto_paper_trade": False, "day_trading": False})
+    changes = {"enabled": True, "auto_paper_trade": True, "daily_backtest_audit": True, "market_hours_only": True,
+               "day_trading": True}
     if req.watchlist:
         changes["watchlist"] = req.watchlist
-    out = sentinel.update_config(changes)
+    for k in ("interval_minutes", "universe_mode", "scan_per_bucket"):
+        if getattr(req, k) is not None:
+            changes[k] = getattr(req, k)
+    try:
+        out = sentinel.update_config(changes)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
     sentinel.run_now()
     return out
+
+
+@router.get("/scan")
+async def scan_result(market: str = Query("IN"), full: bool = Query(False)):
+    """Latest whole-market scan (large / mid / small caps): funnel and the best candidates per bucket."""
+    from agents import scanner
+    m = market.upper()
+    top = 0 if full else 12
+    hit = scanner._SCANS.get(m)
+    if hit:
+        return scanner.summary(hit, top)
+    saved = scanner.last_saved(m)
+    if saved:
+        return scanner.summary(saved, top)
+    raise HTTPException(404, f"No {m} scan yet. It runs at the start of each autopilot cycle, or POST /sentinel/scan.")
+
+
+@router.post("/scan", dependencies=[Depends(require_api_key)])
+async def run_scan(market: str = Query("IN"), full: bool = Query(False)):
+    """Screen the whole market now (no LLM tokens; ~1-3 min of Yahoo downloads)."""
+    from agents import scanner
+    try:
+        return scanner.summary(await scanner.scan(market.upper(), force=True), 0 if full else 12)
+    except scanner.ScanUnavailable as exc:
+        raise HTTPException(503, str(exc))
+
+
+@router.get("/daytrading")
+async def daytrading_status():
+    """The intraday desk's paper book per market: equity, open positions, trades, daily P&L."""
+    from services.daytrading.desk import get_desk
+    return get_desk().status()
+
+
+@router.post("/daytrading/reset", dependencies=[Depends(require_api_key)])
+async def daytrading_reset(market: str = Query("IN")):
+    from services.daytrading.desk import get_desk
+    m = market.upper()
+    if m not in ("IN", "US"):
+        raise HTTPException(400, "market must be IN or US")
+    get_desk().reset(m)
+    return get_desk().status()[m]
+
+
+@router.get("/floor")
+async def trading_floor(limit: int = Query(1200, ge=50, le=2000)):
+    """Everything the team said this session (newest last), every committee decision, and one order tape
+    across the swing fund (both markets) and the intraday desk."""
+    from services.daytrading.desk import get_desk
+    from services.paper_trading.registry import get_account
+    tape = []
+    for market, user in (("IN", "public"), ("US", "public_us")):
+        try:
+            for o in get_account(user).trade_history[-100:]:
+                tape.append({"time": o.get("timestamp"), "book": "Swing fund", "market": market, "symbol": o.get("symbol"),
+                             "side": o.get("action"), "quantity": o.get("quantity"), "price": o.get("price"),
+                             "pnl": o.get("realized_pnl"), "note": o.get("reason") or o.get("source")})
+        except RuntimeError:
+            pass
+    for market, d in get_desk().status().items():
+        for t in d["recent_trades"]:
+            tape.append({"time": t["entry_time"], "book": "Day desk", "market": market, "symbol": t["symbol"],
+                         "side": "BUY" if t["side"] == "LONG" else "SHORT", "quantity": t["quantity"], "price": t["entry_price"],
+                         "pnl": None, "note": t.get("why")})
+            if t.get("exit_price") is not None:
+                tape.append({"time": t["exit_time"], "book": "Day desk", "market": market, "symbol": t["symbol"],
+                             "side": "SELL" if t["side"] == "LONG" else "COVER", "quantity": t["quantity"], "price": t["exit_price"],
+                             "pnl": t.get("pnl"), "note": (t.get("exit_reason") or "").replace("_", " ").lower()})
+    tape.sort(key=lambda x: x["time"] or "", reverse=True)
+    st = sentinel.status()
+    return {"activity": st["activity"], "multibagger_running": st.get("multibagger_running"), "config": st["config"], "log": sentinel.state["log"][-limit:],
+            "runs": sentinel.state["runs"][-40:], "tape": tape[:200]}
+
+
+@router.get("/case/{decision_id}")
+async def committee_case(decision_id: str):
+    """Everything the committee said and decided for one decision: data, analysts, debate, trader, risk, PM."""
+    import json as _json
+    from agents.sentinel import CASES_DIR
+    if not decision_id.replace("-", "").isalnum():
+        raise HTTPException(400, "bad decision id")
+    p = CASES_DIR / f"{decision_id}.json"
+    if p.exists():
+        return _json.loads(p.read_text(encoding="utf-8"))
+    from agents.firm_brain import get_firm_memory
+    d = next((x for x in get_firm_memory().all_decisions() if x.get("decision_id") == decision_id), None)
+    if not d:
+        raise HTTPException(404, "No record of that decision.")
+    return {"decision_id": decision_id, "symbol": d.get("symbol"), "summary_only": True, "record": d,
+            "note": "Made before full committee records were kept: only the recorded thesis is available."}
+
+
+@router.get("/journal")
+async def journal(market: str = Query("IN")):
+    """Every trade with the reason it was taken, plus where today's P&L came from."""
+    from datetime import datetime as _dt
+    from agents.firm_brain import get_firm_memory
+    from packages.market_calendar.calendar import IST_TIMEZONE
+    from services.daytrading.desk import get_desk
+    from services.paper_trading.registry import get_account
+    m = market.upper()
+    today = _dt.now(IST_TIMEZONE).date().isoformat()
+    desk = get_desk().status()[m]
+    day_trades = [t for t in desk["recent_trades"]]
+    closed = [t for t in day_trades if t.get("exit_price") is not None]
+    by_reason: dict = {}
+    for t in closed:
+        k = t.get("exit_reason") or "?"
+        by_reason.setdefault(k, {"trades": 0, "pnl": 0.0, "fees": 0.0})
+        by_reason[k]["trades"] += 1
+        by_reason[k]["pnl"] = round(by_reason[k]["pnl"] + (t.get("pnl") or 0), 2)
+        by_reason[k]["fees"] = round(by_reason[k]["fees"] + (t.get("fees") or 0), 2)
+    acc = get_account("public_us" if m == "US" else "public")
+    decisions = {d.get("decision_id"): d for d in get_firm_memory().all_decisions()}
+    swing = []
+    for r in reversed(sentinel.state["runs"]):
+        if r.get("paper") and r.get("symbol", "").endswith(".US") == (m == "US"):
+            d = decisions.get(r["decision_id"], {})
+            swing.append({**r, "thesis": d.get("thesis") or r.get("memo")})
+    summ = acc.get_portfolio_summary(current_quotes={})
+    return {
+        "market": m, "date": today,
+        "day_desk": {"realized_total": desk["total_realized"], "closed": len(closed), "win_rate_pct": desk["win_rate_pct"],
+                     "gross_before_fees": round(sum((t.get("pnl") or 0) + (t.get("fees") or 0) for t in closed), 2),
+                     "fees": round(sum(t.get("fees") or 0 for t in closed), 2), "by_exit": by_reason,
+                     "trades": list(reversed(day_trades))},
+        "swing_fund": {"realized": summ.get("realized_pnl"), "fees": summ.get("total_fees_paid"),
+                       "orders": list(reversed(acc.trade_history[-60:])), "decisions": swing[:40]},
+    }

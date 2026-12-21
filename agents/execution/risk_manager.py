@@ -75,7 +75,7 @@ class RiskManagementAgent(BaseAgent):
             "size_notes": notes,
             "summary": (
                 f"{'Approved' if approved else 'Rejected'}: R:R 1:{rr:.2f} (min {self.min_rr}), stop {risk_pct:.2f}% "
-                f"(max {self.max_stop_pct}%), {shares if approved else 0} shares, risk ₹{total_risk if approved else 0:,.0f}."
+                f"(max {self.max_stop_pct}%), {shares if approved else 0} shares, risk {total_risk if approved else 0:,.0f} (stock currency)."
             ),
         }
 

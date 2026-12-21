@@ -25,6 +25,10 @@ from packages.market_data.universe import (
     INDEX_DEFINITIONS,
     INDIAN_EQUITY_UNIVERSE,
     SECTOR_INDEX_DEFINITIONS,
+    US_EQUITY_UNIVERSE,
+    US_INDEX_DEFINITIONS,
+    US_SECTOR_DEFINITIONS,
+    market_of,
     index_definition,
     normalize_symbol,
     stock_info,
@@ -129,7 +133,7 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
         info = stock_info(symbol)
         return Quote(
             symbol=symbol,
-            exchange=Exchange.NSE,
+            exchange=Exchange.US if market_of(symbol) == "US" else Exchange.NSE,
             company_name=info["name"] if info else None,
             last_price=price,
             change=chg,
@@ -183,7 +187,7 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
             info = stock_info(sym)
             return Quote(
                 symbol=sym,
-                exchange=Exchange.NSE,
+                exchange=Exchange.US if market_of(sym) == "US" else Exchange.NSE,
                 company_name=info["name"] if info else None,
                 last_price=round(last, 2),
                 change=chg,
@@ -214,10 +218,11 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                 logger.warning("could not build quote for %s: %s", sym, exc)
         return out
 
-    async def get_index_quotes(self) -> List[IndexQuote]:
-        frames = await self._bulk_daily([d["yahoo"] for d in INDEX_DEFINITIONS], period="5d")
+    async def get_index_quotes(self, market: str = "IN") -> List[IndexQuote]:
+        defs = US_INDEX_DEFINITIONS if market.upper() == "US" else INDEX_DEFINITIONS
+        frames = await self._bulk_daily([d["yahoo"] for d in defs], period="5d")
         out: List[IndexQuote] = []
-        for d in INDEX_DEFINITIONS:
+        for d in defs:
             df = frames.get(d["yahoo"])
             if df is None:
                 continue
@@ -304,7 +309,20 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
         return candles
 
     # ── breadth / flows / sectors ─────────────────────────────────────────
-    async def get_market_breadth(self) -> MarketBreadth:
+    async def get_market_breadth(self, market: str = "IN") -> MarketBreadth:
+        if market.upper() == "US":
+            async def _load_us() -> MarketBreadth:
+                quotes = await self.get_quotes_bulk([s["symbol"] for s in US_EQUITY_UNIVERSE])
+                adv = sum(1 for q in quotes.values() if q.percent_change > 0)
+                dec = sum(1 for q in quotes.values() if q.percent_change < 0)
+                return MarketBreadth(
+                    advances=adv, declines=dec, unchanged=len(quotes) - adv - dec,
+                    advance_decline_ratio=round(adv / max(dec, 1), 2), highs_52w=None, lows_52w=None,
+                    upper_circuits=None, lower_circuits=None, total_traded_stocks=len(quotes),
+                    universe=f"Tracked US large caps ({len(quotes)} stocks, Yahoo live)",
+                    timestamp=datetime.now(IST_TIMEZONE))
+            return await self._cache.get_or_load("breadth:US", 60.0, _load_us)
+
         async def _load() -> MarketBreadth:
             import time as _t
             try:
@@ -379,21 +397,24 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
 
         return await self._cache.get_or_load("fii_dii", 600.0, _load)
 
-    async def get_sector_performance(self) -> List[SectorPerformance]:
-        frames = await self._bulk_daily([d["yahoo"] for d in SECTOR_INDEX_DEFINITIONS], period="5d")
+    async def get_sector_performance(self, market: str = "IN") -> List[SectorPerformance]:
+        us = market.upper() == "US"
+        defs = US_SECTOR_DEFINITIONS if us else SECTOR_INDEX_DEFINITIONS
+        universe = US_EQUITY_UNIVERSE if us else INDIAN_EQUITY_UNIVERSE
+        frames = await self._bulk_daily([d["yahoo"] for d in defs], period="5d")
         try:
-            stock_quotes = await self.get_quotes_bulk([s["symbol"] for s in INDIAN_EQUITY_UNIVERSE])
+            stock_quotes = await self.get_quotes_bulk([s["symbol"] for s in universe])
         except MarketDataUnavailable:
             stock_quotes = {}
         out: List[SectorPerformance] = []
-        for d in SECTOR_INDEX_DEFINITIONS:
+        for d in defs:
             df = frames.get(d["yahoo"])
             if df is None:
                 continue
             q = self._quote_from_frame(d["sector_name"], df, self.provider_name)
             members = [
                 stock_quotes[s["symbol"]]
-                for s in INDIAN_EQUITY_UNIVERSE
+                for s in universe
                 if s["sector"] == d["sector"] and s["symbol"] in stock_quotes
             ]
             top = max(members, key=lambda m: m.percent_change).symbol if members else None
@@ -412,10 +433,10 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
             raise MarketDataUnavailable("No sector index data available from Yahoo")
         return out
 
-    async def get_symbols(self, query: Optional[str] = None, limit: int = 50) -> List[SymbolInfo]:
+    async def get_symbols(self, query: Optional[str] = None, limit: int = 50, market: str = "IN") -> List[SymbolInfo]:
         q = (query or "").upper()
         out = []
-        for s in INDIAN_EQUITY_UNIVERSE:
+        for s in (US_EQUITY_UNIVERSE if market.upper() == "US" else INDIAN_EQUITY_UNIVERSE):
             if q and q not in s["symbol"] and q not in s["name"].upper():
                 continue
             out.append(
@@ -423,7 +444,8 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                     symbol=s["symbol"],
                     company_name=s["name"],
                     sector=s["sector"],
-                    lot_size=s["lot"],
+                    lot_size=s.get("lot") or 1,
+                    exchange=Exchange.US if market.upper() == "US" else Exchange.NSE,
                     instrument_type=InstrumentType.EQUITY,
                 )
             )

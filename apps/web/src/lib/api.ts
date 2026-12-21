@@ -1,152 +1,109 @@
 /**
- * Market AI — Typed REST client for the FastAPI backend.
- * All endpoints are routed under `/api/v1` (see apps/api/app/core/config.py).
+ * Trader Pro — REST client. Same-origin `/api/v1` is proxied by Next.js to FastAPI (next.config.ts).
+ * Every market-aware call takes `market` ("IN" | "US").
  */
 
-import type {
-  MarketStatusResponse,
-  IndexQuote,
-  Candle,
-  MarketBreadth,
-  FiiDiiActivity,
-  SectorPerformance,
-  MarketRegimeState,
-  Quote,
-} from "@/types";
+export type Market = "IN" | "US";
+export type J = Record<string, any>;
 
-// Empty = same origin: Next.js proxies /api/v1 to FastAPI (see next.config.ts).
-const BASE_URL =
-  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL) || "";
-const API = `${BASE_URL}/api/v1`;
+const BASE = (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL) || "";
+// Set NEXT_PUBLIC_MARKET_AI_API_KEY (apps/web/.env.local) to the same value as MARKET_AI_API_KEY to switch on key protection.
+const KEY = (typeof process !== "undefined" && process.env.NEXT_PUBLIC_MARKET_AI_API_KEY) || "";
 
-// Set NEXT_PUBLIC_MARKET_AI_API_KEY to the same value as MARKET_AI_API_KEY to switch on API-key protection.
-// Fine for a dashboard that only you open on your own PC; anyone who can load the page can read it.
-const API_KEY = (typeof process !== "undefined" && process.env.NEXT_PUBLIC_MARKET_AI_API_KEY) || "";
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API}${path}`, {
-    cache: "no-store",
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(API_KEY ? { "X-API-Key": API_KEY } : {}),
-      ...((init?.headers as Record<string, string>) || {}),
-    },
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`${res.status} ${res.statusText} — ${path} — ${body.slice(0, 200)}`);
+export class ApiError extends Error {
+  constructor(public status: number, public detail: string, public path: string) {
+    super(detail || `HTTP ${status}`);
   }
-  if (res.status === 204) return undefined as unknown as T;
-  return (await res.json()) as T;
 }
 
-const GET  = <T,>(path: string) => request<T>(path);
-const POST = <T,>(path: string, body?: unknown) =>
-  request<T>(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
-const DEL  = <T,>(path: string) => request<T>(path, { method: "DELETE" });
+async function req<T = any>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}/api/v1${path}`, {
+    cache: "no-store",
+    ...init,
+    headers: { "Content-Type": "application/json", ...(KEY ? { "X-API-Key": KEY } : {}), ...((init?.headers as J) || {}) },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let detail = text;
+    try { const j = JSON.parse(text); detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail ?? j); } catch { /* plain text */ }
+    throw new ApiError(res.status, detail.slice(0, 400), path);
+  }
+  return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
+}
+const get = <T = any>(p: string) => req<T>(p);
+const post = <T = any>(p: string, body?: unknown) => req<T>(p, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) });
+const del = <T = any>(p: string) => req<T>(p, { method: "DELETE" });
+const q = encodeURIComponent;
 
-export const MarketAPI = {
-  // ─── Market Intelligence ─────────────────────────────────────────────
-  getMarketStatus:   ()                                                      => GET<MarketStatusResponse>("/market/status"),
-  getIndices:        ()                                                      => GET<IndexQuote[]>("/market/indices"),
-  getIndexHistory:   (symbol: string, timeframe = "1D", limit = 60)          =>
-    GET<Candle[]>(`/market/indices/${encodeURIComponent(symbol)}/history?timeframe=${timeframe}&limit=${limit}`),
-  getMarketBreadth:  ()                                                      => GET<MarketBreadth>("/market/breadth"),
-  getFiiDii:         ()                                                      => GET<FiiDiiActivity>("/market/fii-dii"),
-  getSectors:        ()                                                      => GET<SectorPerformance[]>("/market/sectors"),
-  getMarketRegime:   ()                                                      => GET<MarketRegimeState>("/market/regime"),
-  getStocks:         (limit = 20)                                            => GET<Quote[]>(`/market/stocks?limit=${limit}`),
-  getStockFeatures:  (symbol: string)                                        => GET<Record<string, unknown>>(`/market/features/${encodeURIComponent(symbol)}`),
-  getStockDetails:   (symbol: string)                                        => GET<Record<string, unknown>>(`/market/stocks/${encodeURIComponent(symbol)}/details`),
-  getStockPrediction:(symbol: string, horizon?: string)                      =>
-    GET<Record<string, unknown>>(`/market/predictions/${encodeURIComponent(symbol)}${horizon ? `?horizon=${horizon}` : ""}`),
-  getStockPredictionsBatch: (symbols: string[], horizon = "5D")              =>
-    GET<Array<Record<string, unknown>>>(`/market/predictions-batch?symbols=${encodeURIComponent(symbols.join(","))}&horizon=${horizon}`),
-
-  // ─── Derivatives ─────────────────────────────────────────────────────
-  getFnoUniverse:    ()                                                      => GET<Record<string, unknown>[]>("/derivatives/fno-universe"),
-  getOptionChain:    (symbol: string, strikes = 17)                          =>
-    GET<Record<string, unknown>>(`/derivatives/option-chain/${encodeURIComponent(symbol)}?strikes=${strikes}`),
-
-  // ─── Strategy Lab ────────────────────────────────────────────────────
-  getStrategyTemplates:        ()                                            => GET<Record<string, unknown>[]>("/strategies/templates"),
-  generateStrategyFromPrompt:  (prompt: string)                              => POST<Record<string, unknown>>("/strategies/generate-from-prompt", { prompt }),
-  runBacktest:                 (strategy: unknown, symbol: string, capital = 1_000_000) =>
-    POST<Record<string, unknown>>("/strategies/backtest", { strategy, symbol, capital }),
-
-  // ─── Paper Trading ───────────────────────────────────────────────────
-  getPaperAccountSummary: ()                                                 => GET<Record<string, unknown>>("/paper/account/summary"),
-  placePaperOrder:        (payload: {
-    symbol: string; action: string; quantity: number;
-    order_type?: string; limit_price?: number;
-    stop_loss?: number | null; target?: number | null;
-  })                                                                         => POST<Record<string, unknown>>("/paper/orders/place", payload),
-  resetPaperAccount:      (initial_balance = 1_000_000)                      => POST<Record<string, unknown>>("/paper/account/reset", { initial_balance }),
-
-  // ─── Tournaments & Evolution ─────────────────────────────────────────
-  getTournamentLeaderboard: (asset?: string) =>
-    GET<Record<string, unknown>>(`/tournaments/leaderboard${asset ? `?asset=${encodeURIComponent(asset)}` : ""}`),
-
-  // ─── Hermes Agent Hub ────────────────────────────────────────────────
-  getAgentDeliberations: (symbol: string, research = true)                   => GET<Record<string, unknown>>(`/agent-hub/deliberations/${encodeURIComponent(symbol)}?research=${research}`),
-
-  // ─── Research ────────────────────────────────────────────────────────
-  getDeepResearch:   (symbol: string)                                        => GET<Record<string, unknown>>(`/research/deep-dive/${encodeURIComponent(symbol)}`),
-
-  // ─── Alerts ──────────────────────────────────────────────────────────
-  getAlertRules:     ()                                                      => GET<Record<string, unknown>[]>("/alerts/rules"),
-  getAlertHistory:   ()                                                      => GET<Record<string, unknown>[]>("/alerts/history"),
-  createAlertRule:   (rule: Record<string, unknown>)                         => POST<Record<string, unknown>>("/alerts/rules", rule),
-  deleteAlertRule:   (ruleId: string)                                        => DEL<Record<string, unknown>>(`/alerts/rules/${encodeURIComponent(ruleId)}`),
-
-  // ─── Portfolio Risk ──────────────────────────────────────────────────
-  getPortfolioRiskAnalysis: ()                                               => POST<Record<string, unknown>>("/risk/portfolio-analysis", {}),
-
-  // ─── Market Tutor ────────────────────────────────────────────────────
-  askMarketTutor:    (question: string)                                      => POST<Record<string, unknown>>("/tutor/ask", { question }),
-
-  // ─── Voice & Avatar ──────────────────────────────────────────────────
-  synthesizeBriefing: (text: string)                                         => POST<Record<string, unknown>>("/voice/synthesize-briefing", { text }),
-  generateAvatar:     (text: string, image_path?: string)                    => POST<Record<string, unknown>>("/voice/generate-avatar", { text, image_path }),
-
-  // ─── Telegram ────────────────────────────────────────────────────────
-  telegramTestPing:   (message: string)                                      => POST<Record<string, unknown>>("/telegram/test-ping", { message }),
-  telegramBroadcast:  (payload: {
-    symbol: string; action: string;
-    entry_price: number; target_1: number; stop_loss: number; rationale: string;
-  })                                                                         => POST<Record<string, unknown>>("/telegram/broadcast-alert", payload),
-
-  // ─── Company Brain (LongCat 2.5) ─────────────────────────────────────
-  getBrainStatus:    ()                                                      => GET<Record<string, unknown>>("/brain/status"),
-  getBrainMemory:    (symbol?: string)                                       => GET<Record<string, unknown>>(`/brain/memory${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ""}`),
-  askBrain:          (question: string, symbol?: string, history?: Array<{ role: string; content: string }>) =>
-    POST<Record<string, unknown>>("/brain/ask", { question, symbol, history }),
-  refreshHouseView:  ()                                                      => POST<Record<string, unknown>>("/brain/house-view"),
-  reflectBrain:      ()                                                      => POST<Record<string, unknown>>("/brain/reflect"),
-  startAgentRun:     (symbol: string, research = true)                       => POST<{ run_id: string }>(`/agent-hub/runs/${encodeURIComponent(symbol)}?research=${research}`),
-  getAgentRun:       (runId: string, since = 0)                              => GET<Record<string, any>>(`/agent-hub/runs/${encodeURIComponent(runId)}?since=${since}`),
-  hermesChat:        (message: string, session_id = "dashboard")             => POST<{ run_id: string }>("/hermes/chat", { message, session_id }),
-  hermesRun:         (runId: string, since = 0)                              => GET<Record<string, any>>(`/hermes/runs/${encodeURIComponent(runId)}?since=${since}`),
-  hermesState:       ()                                                      => GET<Record<string, any>>("/hermes/state"),
-  multibaggerScan:   (symbols?: string[], top_n = 3)                         => POST<Record<string, any>>("/multibagger/scan", { symbols, top_n }),
-  multibaggerRun:    (id: string, since = 0)                                 => GET<Record<string, any>>(`/multibagger/runs/${id}?since=${since}`),
-  multibaggerLatest: ()                                                      => GET<Record<string, any>>("/multibagger/latest"),
-  multibaggerUniverse: ()                                                    => GET<Record<string, any>>("/multibagger/universe"),
-  backtestRun:       ()                                                      => POST<Record<string, any>>("/backtest-agency/run"),
-  backtestStatus:    ()                                                      => GET<Record<string, any>>("/backtest-agency/status"),
-  backtestLatest:    ()                                                      => GET<Record<string, any>>("/backtest-agency/latest"),
-  backtestReports:   ()                                                      => GET<string[]>("/backtest-agency/reports"),
-  autopilot:         (on: boolean, watchlist?: string[])                     => POST<Record<string, any>>("/sentinel/autopilot", { on, watchlist }),
-  getSentinel:       ()                                                      => GET<Record<string, any>>("/sentinel/status"),
-  configureSentinel: (changes: Record<string, unknown>)                      => POST<Record<string, any>>("/sentinel/config", changes),
-  runSentinelNow:    ()                                                      => POST<Record<string, any>>("/sentinel/run-now"),
-  runAndPaperTrade:  (symbol: string)                                        => POST<Record<string, unknown>>(`/agent-hub/deliberations/${encodeURIComponent(symbol)}/execute`),
-
-  // ─── Skills Registry ─────────────────────────────────────────────────
-  listSkills:        ()                                                      => GET<Record<string, unknown>[]>("/skills"),
-  getSkill:          (id: string)                                            => GET<Record<string, unknown>>(`/skills/${encodeURIComponent(id)}`),
+export const api = {
+  // markets
+  status: (m: Market) => get(`/market/status?market=${m}`),
+  indices: (m: Market) => get<J[]>(`/market/indices?market=${m}`),
+  history: (symbol: string, limit = 260) => get<J[]>(`/market/indices/${q(symbol)}/history?timeframe=1D&limit=${limit}`),
+  stocks: (m: Market) => get<J[]>(`/market/stocks?market=${m}&limit=40`),
+  breadth: (m: Market) => get(`/market/breadth?market=${m}`),
+  sectors: (m: Market) => get<J[]>(`/market/sectors?market=${m}`),
+  regime: (m: Market) => get(`/market/regime?market=${m}`),
+  flows: () => get(`/market/fii-dii`),
+  details: (symbol: string) => get(`/market/stocks/${q(symbol)}/details`),
+  signals: (symbols: string[], horizon: string) => get<J[]>(`/market/predictions-batch?symbols=${q(symbols.join(","))}&horizon=${horizon}`),
+  modelCard: (m: Market, horizon: string) => get(`/market/model-card?market=${m}&horizon=${horizon}`),
+  // options (India)
+  fnoUniverse: () => get<J[]>(`/derivatives/fno-universe`),
+  chain: (symbol: string, strikes = 21) => get(`/derivatives/option-chain/${q(symbol)}?strikes=${strikes}`),
+  // fund / autopilot
+  sentinel: () => get(`/sentinel/status`),
+  sentinelConfig: (c: J) => post(`/sentinel/config`, c),
+  sentinelRunNow: () => post(`/sentinel/run-now`),
+  autopilot: (on: boolean, opts: J = {}) => post(`/sentinel/autopilot`, { on, ...opts }),
+  scan: (m: Market, full = false) => get(`/sentinel/scan?market=${m}&full=${full}`),
+  scanNow: (m: Market, full = false) => post(`/sentinel/scan?market=${m}&full=${full}`),
+  webCheck: () => get(`/research/web-search`),
+  dayDesk: () => get(`/sentinel/daytrading`),
+  floor: () => get(`/sentinel/floor`),
+  brains: () => get(`/brains`),
+  setBrain: (agent: string, tier: string) => post(`/brains`, { agent, tier }),
+  chartReader: (on: boolean) => post(`/brains/chart-reader`, { on }),
+  journal: (m: Market) => get(`/sentinel/journal?market=${m}`),
+  committeeCase: (id: string) => get(`/sentinel/case/${q(id)}`),
+  connections: () => get<J[]>(`/connections`),
+  saveConnection: (name: string, value: string) => post(`/connections`, { name, value }),
+  paper: (m: Market) => get(`/paper/account/summary?market=${m}`),
+  order: (o: J) => post(`/paper/orders/place`, o),
+  resetPaper: (m: Market, initial_balance: number) => post(`/paper/account/reset?market=${m}`, { initial_balance }),
+  risk: () => post(`/risk/portfolio-analysis`, {}),
+  alerts: () => get<J[]>(`/alerts/rules`),
+  alertHistory: () => get<J[]>(`/alerts/history`),
+  addAlert: (r: J) => post(`/alerts/rules`, r),
+  deleteAlert: (id: string) => del(`/alerts/rules/${q(id)}`),
+  // agents
+  hermesChat: (message: string) => post<{ run_id: string }>(`/hermes/chat`, { message, session_id: "dashboard" }),
+  hermesRun: (id: string, since = 0) => get(`/hermes/runs/${q(id)}?since=${since}`),
+  hermesState: () => get(`/hermes/state`),
+  brain: () => get(`/brain/status`),
+  memory: () => get(`/brain/memory`),
+  houseView: () => post(`/brain/house-view`),
+  reflect: () => post(`/brain/reflect`),
+  committeeStart: (symbol: string) => post<{ run_id: string }>(`/agent-hub/runs/${q(symbol)}?research=false`),
+  committeeRun: (id: string, since = 0) => get(`/agent-hub/runs/${q(id)}?since=${since}`),
+  committeeRuns: () => get<J[]>(`/agent-hub/runs`),
+  research: (symbol: string) => get(`/research/deep-dive/${q(symbol)}`),
+  // multibagger + audit
+  mbScan: (market: Market, top_n: number, symbols?: string[]) => post(`/multibagger/scan`, { market, top_n, symbols }),
+  mbRun: (id: string, since = 0) => get(`/multibagger/runs/${q(id)}?since=${since}`),
+  mbLatest: () => get(`/multibagger/latest`),
+  mbUniverse: () => get(`/multibagger/universe`),
+  auditRun: () => post(`/backtest-agency/run`),
+  auditStatus: () => get(`/backtest-agency/status`),
+  auditLatest: () => get(`/backtest-agency/latest`),
+  auditReports: () => get<string[]>(`/backtest-agency/reports`),
+  // strategy lab
+  templates: () => get<J[]>(`/strategies/templates`),
+  strategyFromPrompt: (prompt: string) => post(`/strategies/generate-from-prompt`, { prompt }),
+  backtest: (strategy: J, symbol: string, capital: number) => post(`/strategies/backtest`, { strategy, symbol, capital }),
+  tournament: (asset: string) => get(`/tournaments/leaderboard?asset=${q(asset)}`),
+  // settings
+  health: () => get(`/healthz`),
+  telegram: () => get(`/telegram/status`),
+  telegramPing: (message: string) => post(`/telegram/test-ping`, { message }),
 };
-
-export type { MarketStatusResponse, IndexQuote, Candle, MarketBreadth,
-              FiiDiiActivity, SectorPerformance, MarketRegimeState, Quote };

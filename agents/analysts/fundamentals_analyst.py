@@ -22,9 +22,9 @@ SCHEMA = """{
 
 class FundamentalsAnalystAgent(BaseAgent):
     name = "Fundamentals Analyst"
-    role = ("Senior Indian equity fundamental analyst. Judge valuation (P/E, forward P/E, P/B vs sector norms), "
+    role = ("Senior equity fundamental analyst for Indian and US stocks. Judge valuation (P/E, forward P/E, P/B vs sector norms), "
             "quality (ROE, margins), balance-sheet risk (debt/equity) and growth (revenue, earnings). "
-            "Compare against what is normal for the company's sector in India.")
+            "Compare against what is normal for the company's sector in its own market (India or the US).")
 
     async def analyze(self, symbol: str, data_room: Dict[str, Any]) -> Dict[str, Any]:
         f = data_room.get("fundamentals") or {}
@@ -36,7 +36,7 @@ class FundamentalsAnalystAgent(BaseAgent):
                 "strengths": [], "concerns": [], "missing_data": ["all fundamentals"],
             }
         out = await self.think(
-            f"Assess the fundamentals of {symbol} ({data_room.get('company_name')}). Price ₹{data_room['quote'].get('last_price')}.",
+            f"Assess the fundamentals of {symbol} ({data_room.get('company_name')}). Price {data_room.get('currency_symbol', '₹')}{data_room['quote'].get('last_price')}.",
             {"fundamentals": f, "quote": data_room["quote"]},
             SCHEMA, symbol=symbol,
         )

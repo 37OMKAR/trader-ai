@@ -82,6 +82,20 @@ class LLMUsage:
 USAGE = LLMUsage()
 _SEMAPHORE: Optional[asyncio.Semaphore] = None
 _RESOLVED_MODEL: Dict[str, str] = {}
+_FLASH_REJECTED: Dict[str, bool] = {}
+
+
+def billed_tokens(usage: Dict[str, Any], model: str) -> int:
+    """Tokens as LongCat bills them: cached prompt tokens are free, Flash models count at half."""
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    if not prompt and not completion:
+        prompt = int(usage.get("total_tokens") or 0)
+    det = usage.get("prompt_tokens_details") or {}
+    cached = int(det.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or usage.get("cache_hit_tokens") or 0)
+    billed = max(0, prompt - min(cached, prompt)) + completion
+    rate = float(os.getenv("LONGCAT_FLASH_RATE", "0.5")) if "flash" in (model or "").lower() else 1.0
+    return int(round(billed * rate))  # provider -> the Flash model was refused (not available on this key)
 _THINKING_SWITCH: Dict[str, bool] = {}
 BRIEF_NUDGE = ("\n\nIMPORTANT: your previous attempt spent its whole budget thinking and produced no answer. "
                "Think briefly (a few short steps), then write the final answer in the required format right away.")
@@ -155,7 +169,19 @@ class LLMClient:
                  transport: Optional[httpx.AsyncBaseTransport] = None):
         self.preferred = (provider or os.getenv("DEFAULT_LLM_PROVIDER", "longcat")).lower()
         self._transport = transport
-        self.providers = self._build_providers(model)
+        self._model = model
+        self._sig = None
+        self._providers: List[_Provider] = []
+
+    _ENV_KEYS = ("LONGCAT_API_KEY", "LONGCAT_API_KEY_2", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY")
+
+    @property
+    def providers(self) -> List[_Provider]:
+        """Rebuilt whenever a key changes (e.g. saved from the Settings page), so no restart is needed."""
+        sig = tuple(os.getenv(k, "") for k in self._ENV_KEYS)
+        if sig != self._sig:
+            self._providers, self._sig = self._build_providers(self._model), sig
+        return self._providers
 
     # ── configuration ────────────────────────────────────────────────────
     @staticmethod
@@ -175,6 +201,16 @@ class LLMClient:
                 lc_key,
                 models,
             ))
+        lc_key2 = os.getenv("LONGCAT_API_KEY_2", "").strip()
+        if lc_key2 and lc_key2 != lc_key:  # second LongCat account: takes over on rate limits or errors
+            primary = model_override or os.getenv("LONGCAT_MODEL", "LongCat-2.5")
+            providers.append(_Provider(
+                "longcat-2",
+                os.getenv("LONGCAT_BASE_URL", "https://api.longcat.chat/openai").rstrip("/"),
+                lc_key2,
+                [primary] + [m for m in self._split(
+                    os.getenv("LONGCAT_MODEL_FALLBACKS", "LongCat-2.5-Preview,LongCat-2.0")) if m != primary],
+            ))
         if os.getenv("OPENROUTER_API_KEY"):
             providers.append(_Provider(
                 "openrouter", "https://openrouter.ai/api", os.environ["OPENROUTER_API_KEY"],
@@ -187,7 +223,7 @@ class LLMClient:
         if os.getenv("OPENAI_API_KEY"):
             providers.append(_Provider("openai", "https://api.openai.com", os.environ["OPENAI_API_KEY"],
                                        [os.getenv("OPENAI_MODEL", "gpt-4o-mini")]))
-        providers.sort(key=lambda p: 0 if p.name == self.preferred else 1)
+        providers.sort(key=lambda p: 0 if p.name == self.preferred else 1 if p.name.startswith(self.preferred) else 2)
         return providers
 
     @property
@@ -196,7 +232,7 @@ class LLMClient:
 
     def status(self) -> Dict[str, Any]:
         return {
-            "brain": "LongCat 2.5" if any(p.name == "longcat" for p in self.providers) else None,
+            "brain": "LongCat 2.5" if any(p.name.startswith("longcat") for p in self.providers) else None,
             "configured": self.configured,
             "providers": [
                 {"name": p.name, "base_url": p.base_url, "models": p.models,
@@ -210,8 +246,16 @@ class LLMClient:
     # ── public API ───────────────────────────────────────────────────────
     async def generate(self, system_prompt: str, user_prompt: str, temperature: float = 0.4,
                        max_tokens: Optional[int] = None, agent: str = "unknown",
-                       messages: Optional[List[Dict[str, str]]] = None, deep: bool = True) -> str:
-        """Return the model's text answer. Raises LLMUnavailableError if no brain answers."""
+                       messages: Optional[List[Dict[str, str]]] = None, deep: bool = True,
+                       images: Optional[List[str]] = None) -> str:
+        """Return the model's text answer. Raises LLMUnavailableError if no brain answers.
+        The agent's brain tier (agents/brains.py: deep / fast / flash) decides the model and the reasoning mode.
+        `images` are base64 PNGs sent to LongCat-2.5's native vision."""
+        from agents import brains
+        tier = brains.tier_for(agent, deep)
+        if images:
+            tier = "deep" if tier == "flash" else tier  # vision runs on LongCat-2.5
+        deep, flash = tier == "deep", tier == "flash"
         if not self.providers:
             raise LLMUnavailableError(
                 "No LLM brain configured. Put LONGCAT_API_KEY=<your key> in the .env file "
@@ -220,14 +264,18 @@ class LLMClient:
         _budget_check()
         msgs = [{"role": "system", "content": system_prompt}]
         msgs += messages or []
-        msgs.append({"role": "user", "content": user_prompt})
+        if images:
+            msgs.append({"role": "user", "content": [{"type": "text", "text": user_prompt}] + [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}"}} for b in images]})
+        else:
+            msgs.append({"role": "user", "content": user_prompt})
         # LongCat 2.5 thinks before it answers and the thinking counts against max_tokens,
         # so never go below 8192 or the answer gets cut off (finish_reason=length, empty content).
         max_tokens = max(max_tokens or 0, int(os.getenv("LONGCAT_MAX_TOKENS", "8192")), 8192)
         errors: List[str] = []
         for p in self.providers:
             try:
-                text = await self._call(p, msgs, temperature, max_tokens, agent, deep)
+                text = await self._call(p, msgs, temperature, max_tokens, agent, deep, flash)
                 if not text:
                     # The reasoning ate the whole budget (finish_reason=length, empty content).
                     # Retry 1: double the room and ask for short thinking.
@@ -236,12 +284,12 @@ class LLMClient:
                     logger.info("%s: empty reply from %s, retrying with max_tokens=%s and a brevity nudge",
                                 agent, p.name, bigger)
                     _budget_check()
-                    text = await self._call(p, nudge, temperature, bigger, agent, deep)
-                if not text and p.name == "longcat":
+                    text = await self._call(p, nudge, temperature, bigger, agent, deep, flash)
+                if not text and p.name.startswith("longcat"):
                     # Retry 2: answer without the thinking phase.
                     logger.info("%s: still empty, retrying %s with thinking disabled", agent, p.name)
                     _budget_check()
-                    text = await self._call(p, nudge, temperature, bigger, agent, deep=False)
+                    text = await self._call(p, nudge, temperature, bigger, agent, deep=False, flash=flash)
                 if text:
                     if p is not self.providers[0]:
                         logger.warning("%s: answered by BACKUP provider %s (primary failed: %s)", agent, p.name, errors)
@@ -256,13 +304,14 @@ class LLMClient:
 
     async def generate_json(self, system_prompt: str, user_prompt: str, schema_hint: str,
                             temperature: float = 0.3, max_tokens: Optional[int] = None,
-                            agent: str = "unknown", deep: bool = True) -> Dict[str, Any]:
+                            agent: str = "unknown", deep: bool = True,
+                            images: Optional[List[str]] = None) -> Dict[str, Any]:
         """Ask for a JSON object; validate it parses; one repair retry if it doesn't."""
         sys = (
             f"{system_prompt}\n\nRespond with ONE valid JSON object only — no prose, no markdown fences. "
             f"Schema:\n{schema_hint}"
         )
-        raw = await self.generate(sys, user_prompt, temperature, max_tokens, agent, deep=deep)
+        raw = await self.generate(sys, user_prompt, temperature, max_tokens, agent, deep=deep, images=images)
         try:
             data = extract_json(raw)
             if isinstance(data, dict):
@@ -280,12 +329,18 @@ class LLMClient:
         return data
 
     # ── transport ────────────────────────────────────────────────────────
-    async def _call(self, p: _Provider, messages, temperature, max_tokens, agent, deep: bool = True) -> str:
+    async def _call(self, p: _Provider, messages, temperature, max_tokens, agent, deep: bool = True,
+                    flash: bool = False) -> str:
         url = f"{p.base_url}/v1/chat/completions"
         headers = {"Authorization": f"Bearer {p.api_key}", "Content-Type": "application/json", **p.extra_headers}
         # Thinking replies can take several minutes; a short timeout just causes endless retries.
         timeout = max(300.0, float(os.getenv("LONGCAT_TIMEOUT", "600")))
-        models = [_RESOLVED_MODEL[p.name]] if p.name in _RESOLVED_MODEL else p.models
+        models = [_RESOLVED_MODEL[p.name]] if p.name in _RESOLVED_MODEL else list(p.models)
+        # Routine (non-deep) steps go to the faster LongCat Flash model first; decision-makers stay on 2.5.
+        flash_model = os.getenv("LONGCAT_FAST_MODEL", "LongCat-2.6-Flash-Preview").strip()
+        use_flash = flash and p.name.startswith("longcat") and bool(flash_model) and not _FLASH_REJECTED.get(p.name)
+        if use_flash:
+            models = [flash_model] + [m for m in models if m != flash_model]
         last_err = "no attempt"
         async with _semaphore():
             transport = self._transport or LLMClient.default_transport
@@ -295,12 +350,12 @@ class LLMClient:
                                "temperature": temperature, "max_tokens": max_tokens, "stream": False}
                     # Fast mode: ask LongCat to skip its long hidden reasoning for routine agent steps.
                     # If the server doesn't accept the switch we drop it and remember (see 400 handling).
-                    fast = (not deep) and p.name == "longcat" and _THINKING_SWITCH.get(p.name, True) \
+                    fast = (not deep) and p.name.startswith("longcat") and _THINKING_SWITCH.get(p.name, True) \
                         and os.getenv("LONGCAT_FAST_MODE", "on").lower() != "off"
                     if fast:
                         payload["thinking"] = {"type": "disabled"}
                     model_rejected = False
-                    model_was_missing = model != p.models[0]  # we only reach a later model after a "not found"
+                    model_was_missing = model != models[0] and model != flash_model  # a later model after a "not found"
                     for attempt in range(4):
                         t0 = time.monotonic()
                         try:
@@ -342,17 +397,16 @@ class LLMClient:
                             USAGE.last_model = f"{p.name}:{model}"
                             USAGE.last_latency_ms = int((time.monotonic() - t0) * 1000)
                             USAGE.per_agent[agent] = USAGE.per_agent.get(agent, 0) + 1
-                            if p.name == "longcat":
+                            if p.name.startswith("longcat"):
                                 from agents import token_budget
-                                token_budget.record(agent, int(usage.get("total_tokens") or
-                                                               (int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0))))
+                                token_budget.record(agent, billed_tokens(usage, model))
                             logger.info("%s: %s:%s answered in %.1fs (%s tokens, reasoning %s, fast=%s)", agent, p.name, model,
                                         time.monotonic() - t0, usage.get("completion_tokens"),
                                         (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"), fast)
-                            if model != p.models[0]:
+                            if model != p.models[0] and model != flash_model:
                                 logger.warning("%s: answered by fallback model %s:%s (primary %s was rejected)",
                                                agent, p.name, model, p.models[0])
-                            if model == p.models[0] or model_was_missing:
+                            if (model == p.models[0] or model_was_missing) and model != flash_model:
                                 _RESOLVED_MODEL[p.name] = model  # pin only a real "model not found" fallback
                             return text
                         body = resp.text[:300]
@@ -381,7 +435,9 @@ class LLMClient:
                         model_missing = resp.status_code == 404 or (resp.status_code == 400 and any(
                             k in bl for k in ("model_not_found", "does not exist", "invalid model", "unknown model",
                                               "model not found", "unsupported model")))
-                        if model_missing:
+                        if model_missing or (use_flash and model == flash_model):
+                            if model == flash_model:  # Flash refused this call: use LongCat-2.5 for it and remember
+                                _FLASH_REJECTED[p.name] = bool(model_missing)
                             model_rejected = True
                             logger.warning("%s: %s rejected model %s; trying the next configured model", agent, p.name, model)
                             break

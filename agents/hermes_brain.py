@@ -31,6 +31,7 @@ from agents.analysts import (
 from agents.execution import PortfolioManagerAgent, RiskManagementAgent, TraderAgent
 from agents.firm_brain import BaseAgent, FirmMemory, get_firm_memory
 from agents.llm_provider import USAGE, LLMClient
+from packages.market_data.universe import market_of
 from agents.reflection import Reflector
 from agents.reporting import write_report_tree
 from agents.researchers import BearishResearcherAgent, BullishResearcherAgent
@@ -92,20 +93,10 @@ class HermesSupervisorBrain:
             self.conservative_debator, self.neutral_arbiter, self.risk_manager, self.portfolio_manager,
             self.reflector, self.writer)]
 
-    async def _market_regime(self) -> Optional[Dict[str, Any]]:
+    async def _market_regime(self, market: str = "IN") -> Optional[Dict[str, Any]]:
         try:
-            from services.regime_engine.classifier import MarketRegimeClassifier
-            provider = get_market_provider()
-            indices = await provider.get_index_quotes()
-            breadth = await provider.get_market_breadth()
-            try:
-                fii = await provider.get_fii_dii_activity()
-            except Exception:  # noqa: BLE001
-                fii = None
-            nifty = next(i for i in indices if i.symbol == "NIFTY 50")
-            bank = next((i for i in indices if "BANK" in i.symbol), nifty)
-            vix = next((i for i in indices if "VIX" in i.symbol), None)
-            state = MarketRegimeClassifier().evaluate_regime(nifty, bank, vix, breadth, fii)
+            from services.regime_engine.trend_regime import compute_regime
+            state = await compute_regime(get_market_provider(), market)
             return state.model_dump(mode="json")
         except Exception as exc:  # noqa: BLE001
             logger.info("regime unavailable: %s", exc)
@@ -121,6 +112,8 @@ class HermesSupervisorBrain:
         on_event: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
         started = datetime.now(IST_TIMEZONE)
+        if market_of(symbol) == "US" and paper_user == "public":
+            paper_user = "public_us"  # separate USD paper account (never mix currencies)
 
         async def emit(stage: str, agent: str, message: str, data: Any = None, kind: str = "message") -> None:
             if on_event:
@@ -138,12 +131,12 @@ class HermesSupervisorBrain:
 
         await emit("0. Data room", "Hermes", f"Collecting live data for {symbol.upper()} (price, 1y candles, fundamentals, news, macro, flows)…", kind="thinking")
         calls0, tok0 = USAGE.calls, USAGE.prompt_tokens + USAGE.completion_tokens
-        room, regime = await _all(dr.build(symbol), self._market_regime())
+        room, regime = await _all(dr.build(symbol), self._market_regime(market_of(symbol)))
         sym = room["symbol"]
         quote = room["quote"]
         price = float(quote["last_price"])
         await emit("0. Data room", "Hermes",
-                   f"{room['company_name']} live at ₹{price} ({quote.get('percent_change')}%). Market regime: "
+                   f"{room['company_name']} live at {room.get('currency_symbol', '₹')}{price} ({quote.get('percent_change')}%). Market regime: "
                    f"{(regime or {}).get('regime', 'unknown')}. {len(room['news']) if isinstance(room.get('news'), list) else 0} headlines. "
                    f"Handing over to the analyst team.", data={"quote": quote, "regime": regime})
 
@@ -169,6 +162,14 @@ class HermesSupervisorBrain:
                 lambda r: f"{r.get('macro_bias')} — {r.get('summary')}"),
         )
         reports = {"fundamentals": fund, "technicals": tech, "sentiment": sent, "macro": macro}
+        from agents import brains
+        if brains.chart_reader_on():
+            from agents.analysts.chart_reader import ChartReader
+            try:
+                reports["chart"] = await run(st1, "Chart Reader", ChartReader(self.llm).analyze(sym, room),
+                                             lambda r: f"{r.get('bias')} — {r.get('pattern', '')}. {r.get('summary')}")
+            except Exception as exc:  # noqa: BLE001 — a vision failure must not stop the committee
+                await emit(st1, "Chart Reader", f"could not read the chart: {exc}"[:200], kind="error")
         regime_name = (regime or {}).get("regime")
 
         # 2. Debate
@@ -188,7 +189,7 @@ class HermesSupervisorBrain:
         atr = (room.get("technicals") or {}).get("atr_14")
         trade = await run("3. Lead trader", self.trader.name,
                           self.trader.decide_trade(sym, price, reports, bull, bear, atr=atr, market_regime=regime_name),
-                          lambda t: f"{t['action']} @ ₹{t['entry_price']} | stop ₹{t.get('stop_loss')} | target ₹{t.get('target_1')} | "
+                          lambda t: f"{t['action']} @ {room.get('currency_symbol', '₹')}{t['entry_price']} | stop {t.get('stop_loss')} | target {t.get('target_1')} | "
                                     f"confidence {t.get('confidence')} — {t.get('rationale')}")
 
         # 4. Risk committee
@@ -249,13 +250,14 @@ class HermesSupervisorBrain:
         # 8. Memory
         nifty_now = None
         for i in room["market"].get("indices") or []:
-            if isinstance(i, dict) and i.get("symbol") == "NIFTY 50":
+            if isinstance(i, dict) and i.get("symbol") == room.get("benchmark", "NIFTY 50"):
                 nifty_now = i.get("current_value")
         decision_entry = await self.memory.record_decision({
             "symbol": sym, "action": trade["action"], "entry_price": trade["entry_price"],
             "stop_loss": trade.get("stop_loss"), "target_1": trade.get("target_1"),
             "confidence": trade.get("confidence"), "pm_decision": pm["decision"],
-            "thesis": trade.get("rationale"), "nifty_at_decision": nifty_now,
+            "thesis": trade.get("rationale"), "nifty_at_decision": nifty_now, "benchmark_at_decision": nifty_now,
+            "market": room.get("market_code", "IN"), "currency": room.get("currency", "INR"),
             "regime": regime_name, "data_mode": room["data_mode"], "target_2": trade.get("target_2"),
             # Each agent's directional view, so the independent Backtest Agency can score every agent.
             "views": {

@@ -2,10 +2,14 @@
 Market AI — LongCat token budget ledger.
 
 Every LongCat answer's tokens are counted here and saved to disk, so usage survives restarts.
-Two limits protect the prepaid budget:
-    LONGCAT_TOKEN_BUDGET        total tokens bought (default 52,000,000)
-    LONGCAT_DAILY_TOKEN_LIMIT   max tokens per IST day (default 1,500,000; 0 = no daily cap)
-When a limit is reached, LLM calls stop with a clear message instead of silently spending.
+Tokens are counted the way LongCat bills them (the caller passes billed tokens):
+    * cache hits are free (cached prompt tokens are not counted),
+    * LongCat-2.6-Flash-Preview counts at 0.5x,
+    * the first LONGCAT_DAILY_FREE_TOKENS each IST day (default 5,000,000: the daily credit refresh for
+      verified accounts, reset at 00:00, not carried over) do not come out of the prepaid package.
+Limits:
+    LONGCAT_TOKEN_BUDGET        prepaid package (default 52,000,000) — calls stop when it is used up
+    LONGCAT_DAILY_TOKEN_LIMIT   optional cap on all billed tokens per day (0 = no daily cap)
 """
 
 from __future__ import annotations
@@ -32,7 +36,18 @@ def budget() -> int:
 
 
 def daily_limit() -> int:
-    return int(float(os.getenv("LONGCAT_DAILY_TOKEN_LIMIT", "1500000")))
+    return int(float(os.getenv("LONGCAT_DAILY_TOKEN_LIMIT", "0")))
+
+
+def daily_free() -> int:
+    return int(float(os.getenv("LONGCAT_DAILY_FREE_TOKENS", "5000000")))
+
+
+def _package_used(d: Dict[str, Any]) -> int:
+    """Prepaid tokens spent: everything beyond each day's free allowance."""
+    if "package" in d:
+        return int(d["package"])
+    return int(sum(max(0, v - daily_free()) for v in d.get("by_day", {}).values()))
 
 
 def _today() -> str:
@@ -127,10 +142,12 @@ def _record(agent: str, tokens: int) -> None:
         return
     with _LOCK, _FileLock(_path().with_suffix(".lock")):
         d = _load()
+        day = _today()
+        before = d["by_day"].get(day, 0)
+        d["package"] = _package_used(d) + max(0, before + tokens - daily_free()) - max(0, before - daily_free())
         d["total"] += tokens
         d["calls"] += 1
-        day = _today()
-        d["by_day"][day] = d["by_day"].get(day, 0) + tokens
+        d["by_day"][day] = before + tokens
         d["by_day"] = dict(sorted(d["by_day"].items())[-90:])
         a = agent.split(":")[0]
         d["by_agent"][a] = d["by_agent"].get(a, 0) + tokens
@@ -152,9 +169,10 @@ def check() -> None:
         raise BudgetExhausted("Token spending is PAUSED: " + _paused_marker().read_text(encoding="utf-8")[:300])
     with _LOCK, _FileLock(_path().with_suffix(".lock")):
         d = _load()
-    if d["total"] >= budget():
-        raise BudgetExhausted(f"LongCat token budget used up ({d['total']:,} of {budget():,}). "
-                              "Raise LONGCAT_TOKEN_BUDGET in .env after topping up.")
+    pkg = _package_used(d)
+    if pkg >= budget():
+        raise BudgetExhausted(f"LongCat prepaid package used up ({pkg:,} of {budget():,}); today's free credit is "
+                              "also spent. Raise LONGCAT_TOKEN_BUDGET after topping up, or wait for 00:00 IST.")
     lim = daily_limit()
     today = d["by_day"].get(_today(), 0)
     if lim and today >= lim:
@@ -172,14 +190,17 @@ def status() -> Dict[str, Any]:
         return {"error": str(exc), "budget": budget(), "used": None, "remaining": None, "today": None,
                 "daily_limit": daily_limit(), "by_agent": {}, "by_day": {}}
     days = d["by_day"]
-    recent = list(days.values())[-7:]
+    recent = [max(0, v - daily_free()) for v in list(days.values())[-7:]]
     avg_day = sum(recent) / len(recent) if recent else 0
-    left = max(0, budget() - d["total"])
+    pkg = _package_used(d)
+    left = max(0, budget() - pkg)
+    today_used = days.get(_today(), 0)
     per_committee = round(d["committee_tokens"] / d["committees"]) if d.get("committees") else None
     return {
-        "budget": budget(), "used": d["total"], "remaining": left,
-        "used_pct": round(d["total"] / budget() * 100, 2) if budget() else None,
-        "today": days.get(_today(), 0), "daily_limit": daily_limit(),
+        "budget": budget(), "used": pkg, "remaining": left, "billed_all_time": d["total"],
+        "used_pct": round(pkg / budget() * 100, 2) if budget() else None,
+        "today": today_used, "daily_limit": daily_limit(),
+        "daily_free": daily_free(), "free_left_today": max(0, daily_free() - today_used),
         "avg_per_day_7d": round(avg_day),
         "days_left_at_current_rate": round(left / avg_day) if avg_day else None,
         "calls": d["calls"], "tokens_per_committee": per_committee,

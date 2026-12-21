@@ -33,10 +33,13 @@ RUN_TIMEOUT_S = int(os.getenv("MULTIBAGGER_RUN_TIMEOUT_S", "5400"))
 class ScanRequest(BaseModel):
     symbols: Optional[List[str]] = None
     top_n: int = 3
+    market: str = "IN"
 
 
 @router.post("/scan", dependencies=[Depends(require_api_key)])
 async def scan(req: ScanRequest):
+    if req.market.upper() not in ("IN", "US"):
+        raise HTTPException(400, "market must be IN or US")
     try:
         token_budget.check()
     except token_budget.BudgetExhausted as exc:
@@ -62,7 +65,7 @@ async def scan(req: ScanRequest):
 
     async def go():
         try:
-            run["result"] = await asyncio.wait_for(MultibaggerAgency().run(req.symbols, req.top_n, on_event), RUN_TIMEOUT_S)
+            run["result"] = await asyncio.wait_for(MultibaggerAgency().run(req.symbols, req.top_n, on_event, market=req.market.upper()), RUN_TIMEOUT_S)
             run["status"] = "DONE"
         except asyncio.TimeoutError:
             run["status"], run["error"] = "ERROR", f"scan exceeded {RUN_TIMEOUT_S // 60} minutes and was stopped"
@@ -104,7 +107,8 @@ async def picks():
 
 @router.get("/universe")
 async def universe():
-    return {"default_universe": [n for n, _ in INDEX_LISTS], "min_liquidity_cr_per_day": MIN_ADTV_CR,
+    from agents.multibagger.universe import US_INDEX_PAGES
+    return {"default_universe": [n for n, _ in INDEX_LISTS], "default_universe_us": [n for n, _ in US_INDEX_PAGES], "min_liquidity_cr_per_day": MIN_ADTV_CR,
             "max_fundamental_scan": MAX_FUNDAMENTAL_SCAN,
             "lenses": [{k: l[k] for k in ("key", "name", "inspired_by")} for l in LENSES],
             "estimated_tokens_per_candidate": EST_TOKENS_PER_CANDIDATE}

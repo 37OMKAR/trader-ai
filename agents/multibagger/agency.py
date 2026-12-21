@@ -46,7 +46,8 @@ logger = logging.getLogger("market_ai.multibagger")
 DIR = Path(os.getenv("MULTIBAGGER_DIR", "artifacts/multibagger"))
 CAP_OVER_100X = float(os.getenv("MULTIBAGGER_CAP_100X_PCT", "1"))
 CAP_OVER_10X = float(os.getenv("MULTIBAGGER_CAP_10X_PCT", "15"))
-MIN_ADTV_CR = float(os.getenv("MULTIBAGGER_MIN_ADTV_CR", "1"))
+MIN_ADTV_CR = float(os.getenv("MULTIBAGGER_MIN_ADTV_CR", "1"))      # India: Rs 1 cr/day
+MIN_ADTV_US_M = float(os.getenv("MULTIBAGGER_MIN_ADTV_US_M", "1"))  # US: $1M/day
 MAX_FUNDAMENTAL_SCAN = int(os.getenv("MULTIBAGGER_MAX_SCAN", "700"))  # covers all 651 index stocks
 QUORUM = int(os.getenv("MULTIBAGGER_QUORUM", "8"))
 PROMPT_VERSION = "mb-v3"
@@ -183,8 +184,9 @@ async def _cache_put(key: str, value: Dict[str, Any]) -> None:
     await asyncio.to_thread(_cache_put_sync, key, value)
 
 
-async def liquidity_filter(symbols: List[str]) -> Dict[str, Optional[float]]:
-    """Average daily traded value (Rs crore, last ~60 sessions) from one bulk Yahoo download per 100 stocks."""
+async def liquidity_filter(symbols: List[str], divisor: float = 1e7) -> Dict[str, Optional[float]]:
+    """Average daily traded value (last ~60 sessions) in local currency / divisor (1e7 = Rs crore, 1e6 = $ million),
+    from one bulk Yahoo download per 100 stocks."""
     import yfinance as yf
     out: Dict[str, Optional[float]] = {}
 
@@ -203,7 +205,7 @@ async def liquidity_filter(symbols: List[str]) -> Dict[str, Optional[float]]:
                 import pandas as pd
                 sub = df[to_yahoo(s)] if isinstance(df.columns, pd.MultiIndex) else df
                 tv = (sub["Close"] * sub["Volume"]).dropna().tail(60)
-                out[s] = round(float(tv.mean()) / 1e7, 2) if len(tv) >= 20 else None
+                out[s] = round(float(tv.mean()) / divisor, 2) if len(tv) >= 20 else None
             except Exception:  # noqa: BLE001
                 out[s] = None
     return out
@@ -218,7 +220,7 @@ class MultibaggerAgency:
     # ── stage 2: snapshots (cached per day) ──────────────────────────────────
     async def snapshots(self, symbols: List[str]) -> Dict[str, Any]:
         day = datetime.now(IST_TIMEZONE).date().isoformat()
-        cdir = DIR / "snapshots" / f"{day}-{PROMPT_VERSION}"  # code changes never reuse old snapshots
+        cdir = DIR / "snapshots" / f"{day}-{PROMPT_VERSION}"  # markets share it: US symbols end in .US  # code changes never reuse old snapshots
         cdir.mkdir(parents=True, exist_ok=True)
         sem = asyncio.Semaphore(8)
         ok, failed = {}, {}
@@ -386,7 +388,9 @@ class MultibaggerAgency:
 
     # ── full run ─────────────────────────────────────────────────────────────
     async def run(self, symbols: Optional[List[str]] = None, top_n: int = 3,
-                  on_event: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None) -> Dict[str, Any]:
+                  on_event: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+                  market: str = "IN") -> Dict[str, Any]:
+        market = (market or "IN").upper()
         run_id = f"MB-{uuid.uuid4().hex[:8].upper()}"
         started = datetime.now(IST_TIMEZONE)
 
@@ -397,20 +401,22 @@ class MultibaggerAgency:
 
         funnel: Dict[str, Any] = {}
         if symbols:
-            universe = [normalize_symbol(s) for s in symbols if s.strip()]
+            from packages.market_data.universe import us_symbol
+            universe = [us_symbol(s) if market == "US" else normalize_symbol(s) for s in symbols if s.strip()]
             source, meta = "your list", {}
             to_scan = universe
             funnel["universe"] = len(universe)
         else:
-            stocks, source = await fetch_universe()
+            stocks, source = await fetch_universe(market)
             meta = {s["symbol"]: s for s in stocks}
             universe = [s["symbol"] for s in stocks]
             funnel["universe"] = len(universe)
             await emit(None, "Screener", f"Universe: {len(universe)} stocks from {source}. Checking liquidity…", "thinking")
-            liq = await liquidity_filter(universe)
+            liq = await liquidity_filter(universe, divisor=1e6 if market == "US" else 1e7)
             if not any(v is not None for v in liq.values()):
                 raise RuntimeError("Liquidity check got no price data from Yahoo for any stock; scan aborted")
-            liquid = [s for s in universe if (liq.get(s) or 0) >= MIN_ADTV_CR]
+            floor = MIN_ADTV_US_M if market == "US" else MIN_ADTV_CR
+            liquid = [s for s in universe if (liq.get(s) or 0) >= floor]
             funnel["no_price_data"] = sum(1 for s in universe if liq.get(s) is None)
             funnel["illiquid"] = len(universe) - len(liquid) - funnel["no_price_data"]
             funnel["liquid"] = len(liquid)
@@ -436,13 +442,14 @@ class MultibaggerAgency:
         for comp, snap in ranked[:top_n]:
             results.append(await self.analyse(snap, comp, emit))
         report = {
-            "run_id": run_id, "version": PROMPT_VERSION, "started_at": started.isoformat(),
+            "run_id": run_id, "version": PROMPT_VERSION, "market": market, "started_at": started.isoformat(),
             "finished_at": datetime.now(IST_TIMEZONE).isoformat(), "universe_source": source, "funnel": funnel,
             "screen": [{"symbol": s["symbol"], "company_name": s.get("company_name"), "index": (meta.get(s["symbol"]) or {}).get("index"),
                         "sector": s.get("sector"), "score": c["score"], "yartseva": c["yartseva"]["score"],
                         "sqglp": c["sqglp"]["score"], "piotroski": (s.get("piotroski") or {}).get("score"),
                         "fcf_yield_pct": s.get("fcf_yield_3y_avg_pct"), "book_to_market": s.get("book_to_market"),
-                        "market_cap_cr": s.get("market_cap_cr"), "roce_pct": s.get("roce_pct"),
+                        "market_cap_cr": s.get("market_cap_cr"), "market_cap_display": s.get("market_cap_display"),
+                        "roce_pct": s.get("roce_pct"),
                         "revenue_cagr_pct": s.get("revenue_cagr_pct"), "range_pos_pct": s.get("position_in_12m_range_pct"),
                         "implied_growth_pct": s.get("implied_growth_reverse_dcf_pct"),
                         "flags": [f["text"] for f in c["forensic"]["flags"] if f["severity"] != "watch"]}
@@ -453,7 +460,8 @@ class MultibaggerAgency:
                 "factors": "Yartseva (2025) factors 45% + Motilal Oswal SQGLP (2014) 40% + Piotroski 15% (only checks with data count; models without data are re-weighted), minus 8 pts per severe forensic flag; vetoes: negative equity, illiquid. Point bands are house rules that follow the papers' signs.",
                 "odds": f"strategist odds blended 50/50 with a house prior set by factor score; 100x+ capped at {CAP_OVER_100X}%, 10x+ at {CAP_OVER_10X}%",
                 "rules": f"STARTER_POSITION needs >= {QUORUM} valid analyst views, < 2 severe forensic flags, enough factor data and a valid strategist decision; malformed or failed outputs abstain",
-                "liquidity_min_cr_per_day": MIN_ADTV_CR,
+                "liquidity_min_per_day": f"${MIN_ADTV_US_M}M" if market == "US" else f"Rs {MIN_ADTV_CR} cr",
+                "size_note": "US sizes are converted to INR at the live USD/INR rate so one set of size bands applies",
             },
             "disclaimer": "Research on paper only. Multibagger bets usually fail; most capital in such baskets is lost or "
                           "stagnates, and a few winners must pay for the rest. The house prior is a judgement, recalibrated "
@@ -472,7 +480,8 @@ class MultibaggerAgency:
         for r in report["picks"]:
             d = r["decision"]
             pr = d["outcome_probabilities_pct"]
-            picks.append({"run_id": report["run_id"], "symbol": r["symbol"], "picked_at": report["finished_at"],
+            picks.append({"run_id": report["run_id"], "market": report.get("market", "IN"), "symbol": r["symbol"],
+                          "picked_at": report["finished_at"],
                           "price_at_pick": r["snapshot"]["price"], "verdict": d["verdict"],
                           "expected_multiple": d["expected_multiple"], "conviction": d["conviction"],
                           "factor_score": r["factors"]["score"],

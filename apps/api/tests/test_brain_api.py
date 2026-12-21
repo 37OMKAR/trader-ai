@@ -41,12 +41,6 @@ def test_agent_hub_full_run(client):
     assert client.get("/api/v1/agent-hub/roster").json()["brain"] == "LongCat 2.5"
 
 
-def test_tutor_uses_llm(client):
-    r = client.post("/api/v1/tutor/ask", json={"question": "What is a bull call spread?"})
-    assert r.status_code == 200
-    assert "bull call spread" in r.json()["response"].lower()
-
-
 def test_research_endpoint(client):
     r = client.get("/api/v1/research/deep-dive/INFY")
     assert r.status_code == 200

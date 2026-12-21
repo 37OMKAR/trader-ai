@@ -12,7 +12,10 @@ const nextConfig: NextConfig = {
     proxyTimeout: 900_000, // a full LongCat committee run can take several minutes
   },
   async rewrites() {
-    return [{ source: "/api/v1/:path*", destination: `${API_ORIGIN}/api/v1/:path*` }];
+    return [
+      { source: "/api/v1/healthz", destination: `${API_ORIGIN}/healthz` },
+      { source: "/api/v1/:path*", destination: `${API_ORIGIN}/api/v1/:path*` },
+    ];
   },
 };
 
