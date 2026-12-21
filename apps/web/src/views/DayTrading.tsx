@@ -9,8 +9,15 @@ function Book({ market, d }: { market: Market; d: any }) {
   const c = market === "US" ? "$" : "₹";
   const today = d.days.at(-1);
   const trades = [...d.recent_trades].reverse();
+  const status = useLoad(() => api.status(market), [market], 60000);
+  const st = status.data as any;
   return (
     <div className="space-y-5">
+      <div className="flex flex-wrap items-baseline gap-3 border-b border-rule pb-2">
+        <h2 className="text-xl font-bold">{market === "IN" ? "India book (NSE, ₹)" : "US book (NYSE/Nasdaq, $)"}</h2>
+        {st && <span className={`text-sm ${st.is_open ? "text-gain" : "text-muted"}`}>
+          {st.is_open ? "Market open: trading" : `Market closed · opens ${String(st.next_open || "").slice(0, 16)}${market === "US" ? " (20:00 IST)" : ""}`}</span>}
+      </div>
       <section className="panel grid grid-cols-2 gap-5 p-5 md:grid-cols-5">
         <Stat label={`${market === "IN" ? "India" : "US"} desk equity`} value={money(d.equity, c, 0)} sub={`started ${money(d.capital, c, 0)}`} />
         <Stat label="Realised since start" value={money(d.total_realized, c, 0)} sub={pct(d.return_pct, 2)} valueClass={tone(d.total_realized)} />
@@ -40,7 +47,7 @@ function Book({ market, d }: { market: Market; d: any }) {
               </tbody>
             </table>
           </div>
-        ) : <div className="p-5"><Empty>No open intraday positions. The desk checks every 5-minute bar while this exchange is open.</Empty></div>}
+        ) : <div className="p-5"><Empty>No open positions. {st && !st.is_open ? "Everything is squared off before the close; the desk resumes when this market opens." : "The desk checks every 5-minute bar and opens a position when all its rules agree."}</Empty></div>}
       </Panel>
 
       <Panel title="Trade blotter" aside="every buy, short and exit, newest first" pad={false}>
@@ -64,7 +71,7 @@ function Book({ market, d }: { market: Market; d: any }) {
               </tbody>
             </table>
           </div>
-        ) : <div className="p-5"><Empty>No trades yet.</Empty></div>}
+        ) : <div className="p-5"><Empty>{market === "US" ? "No US trades yet: the desk starts when NYSE opens at 20:00 IST." : "No trades yet."}</Empty></div>}
       </Panel>
 
       {d.days.length > 0 && (

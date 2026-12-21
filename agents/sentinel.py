@@ -47,9 +47,12 @@ DEFAULTS: Dict[str, Any] = {
     "day_include_small_caps": True,     # intraday universe also covers the most liquid small caps
     "day_ai_gate": True,                # LongCat Flash risk officer can veto each intraday signal
     "daily_multibagger": True,          # multibagger desk after each market's close on trading days
+    "offhours_research": True,          # between sessions keep researching the next session's candidates (no orders)
+    "offhours_interval_minutes": 30,
 }
 PAPER_USER = "public"
 CASES_DIR = Path(os.getenv("CASES_DIR", "artifacts/committee"))
+REPORTS_DIR = Path(os.getenv("REPORTS_DIR", "artifacts/reports"))
 LOG_PATH = Path(os.getenv("SENTINEL_LOG_PATH", "artifacts/memory/sentinel_log.jsonl"))
 
 
@@ -118,7 +121,7 @@ class Sentinel:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
                 self.config.update(saved.get("config", {}))
                 for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
-                          "weekend_mb", "eod_review"):
+                          "weekend_mb", "eod_review", "hourly_report"):
                     if k in saved.get("state", {}):
                         self.state[k] = saved["state"][k]
             except (ValueError, OSError):
@@ -128,7 +131,7 @@ class Sentinel:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": self.config,
                 "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
-                                                 "weekend_mb", "eod_review")}}
+                                                 "weekend_mb", "eod_review", "hourly_report")}}
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
         tmp.replace(self.path)
@@ -234,15 +237,20 @@ class Sentinel:
         self.state["forced_cycle"] = False
         if not self.config["enabled"]:
             return False
+        self.state["offhours"] = False
+        interval = self.config["interval_minutes"]
         if self.config["market_hours_only"]:
             markets = ({"IN", "US"} if self.config.get("universe_mode") == "scan"
                        else {_mkt(s) for s in self.config["watchlist"]} or {"IN"})
             if not any(_market_open(m, now) for m in markets):
-                return False
+                if not self.config.get("offhours_research"):
+                    return False
+                self.state["offhours"] = True
+                interval = int(self.config.get("offhours_interval_minutes", 30))
         last = self.state["last_cycle_at"]
         if not last:
             return True
-        return now - datetime.fromisoformat(last) >= timedelta(minutes=self.config["interval_minutes"])
+        return now - datetime.fromisoformat(last) >= timedelta(minutes=interval)
 
     async def _loop(self) -> None:
         await self._log({"agent": "Sentinel", "stage": "sentinel", "message": "Sentinel online."})
@@ -297,8 +305,13 @@ class Sentinel:
         may_skip_hours = forced and not self.config["auto_paper_trade"]
         # Each stock only during its own market's hours (NSE or NYSE). A forced "run now" may analyse a
         # closed market, but never while paper trading is on: orders must fill at live prices only.
+        offhours = self.state.get("offhours", False)
         todo = [s for s in symbols
-                if not (self.config["market_hours_only"] and not may_skip_hours and not _market_open(_mkt(s), now))]
+                if offhours or not (self.config["market_hours_only"] and not may_skip_hours and not _market_open(_mkt(s), now))]
+        if offhours and todo:
+            await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "sentinel",
+                             "message": "Markets are closed: off-hours research on the next session's candidates. "
+                                        "Analysis only, no orders until the market opens."})
         sem = asyncio.Semaphore(max(1, int(self.config.get("parallel_committees", 3))))
         working: List[str] = []
         stop = {"budget": False}
@@ -325,7 +338,8 @@ class Sentinel:
                 try:
                     r = await self.hermes.execute_supervisory_workflow(
                         sym, conduct_web_research=self.config["web_research"],
-                        execute_paper=self.config["auto_paper_trade"], on_event=on_event)
+                        execute_paper=self.config["auto_paper_trade"] and _market_open(_mkt(sym), now),
+                        on_event=on_event)
                     t, pm = r["trade_proposal"], r["portfolio_decision"]
                     summary = {"symbol": sym, "started_at": started, "decision_id": r["decision_id"],
                                "action": t["action"], "entry_price": t["entry_price"], "stop_loss": t.get("stop_loss"),
@@ -389,47 +403,113 @@ class Sentinel:
                 await self._log({"agent": "Sentinel", "stage": "error", "kind": "error", "message": f"fast loop: {exc}"[:300]})
             await asyncio.sleep(60)
 
+    async def report(self, market: str, kind: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Hermes reports to the owner: a written briefing built only from the firm's own records.
+        kind: "hourly" (during a session), "close" (after the close) or "now" (asked for from the portal)."""
+        from agents.llm_provider import LLMClient
+        from services.daytrading.desk import get_desk
+        from services.paper_trading.registry import get_account
+        now = now or datetime.now(IST_TIMEZONE)
+        day = now.date().isoformat()
+        d = get_desk().status()[market]
+        acc = get_account(PAPER_USERS[market])
+        from packages.market_data.factory import get_market_provider
+        quotes: Dict[str, float] = {}
+        for sym in list(acc.positions):
+            try:
+                quotes[sym] = (await get_market_provider().get_quote(sym)).last_price
+            except Exception:  # noqa: BLE001 — reported as unpriced, never guessed
+                pass
+        summ = acc.get_portfolio_summary(current_quotes=quotes)
+        decisions = [r for r in self.state["runs"] if (r.get("started_at") or "")[:10] == day
+                     and r.get("symbol", "").endswith(".US") == (market == "US")]
+        agents_today: Dict[str, int] = {}
+        for l in self.state["log"]:
+            if str(l.get("time", "")).startswith(day) and l.get("kind") != "thinking":
+                agents_today[l.get("agent", "?")] = agents_today.get(l.get("agent", "?"), 0) + 1
+        vetoes = [l["message"] for l in self.state["log"] if l.get("agent") == "Intraday Risk Officer"
+                  and str(l.get("time", "")).startswith(day)][-8:]
+        scans = [l["message"] for l in self.state["log"] if l.get("agent") == "Market Scanner"
+                 and str(l.get("time", "")).startswith(day) and l.get("kind") != "thinking"][-3:]
+        facts = {
+            "market": market, "date": day, "time": now.strftime("%H:%M IST"), "report_type": kind,
+            "day_desk_today": next((x for x in d["days"] if x["date"] == day), None),
+            "day_desk_trades_today": [{k: t.get(k) for k in ("symbol", "side", "quantity", "entry_price", "exit_price",
+                                                             "exit_reason", "pnl", "why")}
+                                      for t in d["recent_trades"] if str(t.get("entry_time", ""))[:10] == day],
+            "day_desk_open_now": [{k: p.get(k) for k in ("symbol", "side", "quantity", "entry_price", "stop", "target")} for p in d["open"]],
+            "day_desk_since_start": {k: d[k] for k in ("equity", "total_realized", "return_pct", "trades", "win_rate_pct")},
+            "swing_fund": {k: summ.get(k) for k in ("total_portfolio_value", "total_pnl", "total_pnl_pct", "realized_pnl",
+                                                    "unrealized_pnl", "total_fees_paid", "open_positions_count")},
+            "swing_positions": [{k: p.get(k) for k in ("symbol", "quantity", "average_price", "current_price",
+                                                       "unrealized_pnl", "unrealized_pnl_pct", "stop_loss", "target")}
+                                for p in summ.get("positions", [])],
+            "committee_decisions_today": [{k: r.get(k) for k in ("symbol", "action", "confidence", "pm_decision", "paper", "memo")}
+                                          for r in decisions[-20:]],
+            "scanner_today": scans, "intraday_vetoes": vetoes,
+            "agent_activity_today": dict(sorted(agents_today.items(), key=lambda kv: -kv[1])[:25]),
+        }
+        text = await LLMClient().generate(
+            "You are Hermes, head of an AI paper-trading firm, reporting to the owner (your boss). Write the report in "
+            "plain, direct English with these sections, each short:\n"
+            "1. Headline: one line, numbers first (P&L in the market's currency).\n"
+            "2. Money: day desk and swing fund, realised vs open, fees.\n"
+            "3. What each agency did: scanner, committees (decisions and why), day desk, risk officers' vetoes.\n"
+            "4. What worked and what lost money, with the reason from the facts.\n"
+            "5. Open risk now.\n"
+            "6. Plan for the next session, and any decision you need from the boss.\n"
+            "Use only the facts given; say when something is not in them. Paper money; not investment advice.",
+            json.dumps(facts, default=str)[:20000], temperature=0.3, agent="Hermes")
+        rep = {"id": f"{day}-{market}-{kind}-{now.strftime('%H%M')}", "market": market, "kind": kind,
+               "created_at": now.isoformat(), "text": text, "facts": facts}
+        try:
+            REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            (REPORTS_DIR / f"{rep['id']}.json").write_text(json.dumps(rep, default=str, indent=1), encoding="utf-8")
+        except OSError:
+            logger.exception("could not save report")
+        label = {"hourly": "hourly report", "close": "end-of-day report", "now": "report"}[kind]
+        await self._log({"agent": "Hermes", "stage": "report",
+                         "message": f"{'India' if market == 'IN' else 'US'} {label} to the boss: {text}"[:1500]})
+        if self.config["telegram_alerts"]:
+            try:
+                from services.notification_connectors.telegram_connector import TelegramConnector
+                await TelegramConnector().send_message(f"Hermes {label} ({market}, {now:%d %b %H:%M})\n{text}"[:3800])
+            except Exception:  # noqa: BLE001
+                pass
+        return rep
+
     async def _eod_review(self, now: datetime) -> None:
-        """After each market's close, Hermes reviews the day's intraday and swing results in one LLM call
-        and sends the note to Telegram. One call per market per day."""
+        """Hermes reports to the owner every hour of each session and once after each close."""
         from packages.market_calendar.us_calendar import calendar_for
+        from agents import token_budget
         done = self.state.setdefault("eod_review", {})
+        hourly = self.state.setdefault("hourly_report", {})
         for market in ("IN", "US"):
             cal = calendar_for(market)
             local = now.astimezone(cal.tz)
             day = local.date().isoformat()
-            if done.get(market) == day or not cal.is_trading_day(local.date()):
+            if not cal.is_trading_day(local.date()):
                 continue
+            kind = None
             close = cal.get_next_market_close(local.replace(hour=0, minute=0))
-            if local < close + timedelta(minutes=5) or local > close + timedelta(hours=6):
+            if done.get(market) != day and close + timedelta(minutes=5) <= local <= close + timedelta(hours=8):
+                kind = "close"
+            elif _market_open(market, now) and hourly.get(market) != local.strftime("%Y-%m-%dT%H"):
+                if local.minute >= 50 or hourly.get(market, "")[:10] != day:  # hourly, near the top of each hour
+                    kind = "hourly"
+            if not kind:
                 continue
-            done[market] = day
-            self._save()
             try:
-                from agents import token_budget
-                from agents.llm_provider import LLMClient
-                from services.daytrading.desk import get_desk
                 token_budget.check()
-                d = get_desk().status()[market]
-                today = next((x for x in d["days"] if x["date"] == day), None)
-                swing = [r for r in self.state["runs"] if (r.get("started_at") or "")[:10] == now.date().isoformat()]
-                facts = {"market": market, "date": day, "intraday_today": today,
-                         "intraday_trades_today": [t for t in d["recent_trades"] if (t.get("entry_time") or "")[:10] == day],
-                         "intraday_since_start": {k: d[k] for k in ("equity", "total_realized", "return_pct", "trades", "win_rate_pct")},
-                         "committee_decisions_today": swing[-12:]}
-                note = await LLMClient().generate(
-                    "You are Hermes, chief of an AI paper-trading firm. Write the end-of-day review for the owner: "
-                    "6-10 short lines, numbers first, what worked, what lost money and why, and one concrete change to test "
-                    "tomorrow. Use only the facts given. Paper money; not investment advice.",
-                    json.dumps(facts, default=str)[:12000], temperature=0.3, agent="Hermes (Chief Supervisor)")
-                await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "eod",
-                                 "message": f"{'India' if market == 'IN' else 'US'} end-of-day review: {note}"[:2000]})
-                if self.config["telegram_alerts"]:
-                    from services.notification_connectors.telegram_connector import TelegramConnector
-                    await TelegramConnector().send_message(f"Hermes EOD ({market} {day})\n{note}"[:3500])
+                await self.report(market, kind, now)
+                if kind == "close":
+                    done[market] = day
+                else:
+                    hourly[market] = local.strftime("%Y-%m-%dT%H")
+                self._save()
             except Exception as exc:  # noqa: BLE001
-                await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "eod", "kind": "error",
-                                 "message": f"end-of-day review failed: {exc}"[:300]})
+                await self._log({"agent": "Hermes", "stage": "report", "kind": "error",
+                                 "message": f"report failed: {exc}"[:300]})
 
     async def _weekend_multibagger(self, now: datetime) -> None:
         """Multibagger desk on a schedule, using the daily free LongCat credit:
@@ -485,7 +565,8 @@ class Sentinel:
             reviewed.pop(k, None)
         out = []
         for market in ("IN", "US"):
-            if not _market_open(market, now) and not (forced and not self.config["auto_paper_trade"]):
+            if not _market_open(market, now) and not (forced and not self.config["auto_paper_trade"]) \
+                    and not self.state.get("offhours"):
                 continue
             self.state["activity"] = f"scanning the {'NSE' if market == 'IN' else 'US'} market"
             await self._log({"agent": "Market Scanner", "stage": "scan", "kind": "thinking",

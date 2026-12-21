@@ -62,6 +62,8 @@ export const api = {
   dayDesk: () => get(`/sentinel/daytrading`),
   floor: () => get(`/sentinel/floor`),
   brains: () => get(`/brains`),
+  reports: () => get<J[]>(`/sentinel/reports`),
+  reportNow: (m: Market) => post(`/sentinel/reports?market=${m}`),
   setBrain: (agent: string, tier: string) => post(`/brains`, { agent, tier }),
   chartReader: (on: boolean) => post(`/brains/chart-reader`, { on }),
   journal: (m: Market) => get(`/sentinel/journal?market=${m}`),

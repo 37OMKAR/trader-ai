@@ -6,6 +6,7 @@ import { PageId, Sidebar, TopBar } from "@/components/Shell";
 import FundView from "@/views/Fund";
 import FloorView from "@/views/Floor";
 import BoardroomView from "@/views/Boardroom";
+import ReportsView from "@/views/Reports";
 import JournalView from "@/views/Journal";
 import DayTradingView from "@/views/DayTrading";
 import ScannerView from "@/views/Scanner";
@@ -22,7 +23,7 @@ import PortfolioView from "@/views/Portfolio";
 import SettingsView from "@/views/Settings";
 
 const PAGES: Record<PageId, React.ComponentType> = {
-  boardroom: BoardroomView, floor: FloorView, journal: JournalView, fund: FundView, daytrading: DayTradingView, scanner: ScannerView, markets: MarketsView, signals: SignalsView, options: OptionsView, hermes: HermesView,
+  boardroom: BoardroomView, reports: ReportsView, floor: FloorView, journal: JournalView, fund: FundView, daytrading: DayTradingView, scanner: ScannerView, markets: MarketsView, signals: SignalsView, options: OptionsView, hermes: HermesView,
   committee: CommitteeView, multibagger: MultibaggerView, audit: AuditView, research: ResearchView,
   strategy: StrategyView, portfolio: PortfolioView, settings: SettingsView,
 };

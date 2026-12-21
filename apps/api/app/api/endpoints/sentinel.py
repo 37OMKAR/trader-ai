@@ -37,6 +37,8 @@ class SentinelConfig(BaseModel):
     day_include_small_caps: Optional[bool] = None
     day_ai_gate: Optional[bool] = None
     daily_multibagger: Optional[bool] = None
+    offhours_research: Optional[bool] = None
+    offhours_interval_minutes: Optional[int] = None
 
 
 @router.get("/status")
@@ -212,3 +214,31 @@ async def journal(market: str = Query("IN")):
         "swing_fund": {"realized": summ.get("realized_pnl"), "fees": summ.get("total_fees_paid"),
                        "orders": list(reversed(acc.trade_history[-60:])), "decisions": swing[:40]},
     }
+
+
+@router.get("/reports")
+async def reports(limit: int = Query(30, ge=1, le=200)):
+    """Hermes's reports to the owner, newest first."""
+    import json as _json
+    from agents.sentinel import REPORTS_DIR
+    if not REPORTS_DIR.exists():
+        return []
+    files = sorted(REPORTS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    out = []
+    for f in files:
+        try:
+            r = _json.loads(f.read_text(encoding="utf-8"))
+            out.append({k: r.get(k) for k in ("id", "market", "kind", "created_at", "text")})
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+@router.post("/reports", dependencies=[Depends(require_api_key)])
+async def report_now(market: str = Query("IN")):
+    """Ask Hermes for a report right now."""
+    m = market.upper()
+    if m not in ("IN", "US"):
+        raise HTTPException(400, "market must be IN or US")
+    r = await sentinel.report(m, "now")
+    return {k: r[k] for k in ("id", "market", "kind", "created_at", "text")}

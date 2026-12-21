@@ -4,12 +4,13 @@ import React, { useEffect, useState } from "react";
 import { api, Market } from "@/lib/api";
 import { MARKET, useMarket } from "@/lib/market";
 
-export type PageId = "boardroom" | "floor" | "journal" | "fund" | "daytrading" | "scanner" | "markets" | "signals" | "options" | "hermes" | "committee" | "multibagger" | "audit"
+export type PageId = "boardroom" | "reports" | "floor" | "journal" | "fund" | "daytrading" | "scanner" | "markets" | "signals" | "options" | "hermes" | "committee" | "multibagger" | "audit"
   | "research" | "strategy" | "portfolio" | "settings";
 
 const NAV: { group: string; items: { id: PageId; label: string; note?: string }[] }[] = [
   { group: "Fund", items: [
     { id: "boardroom", label: "Boardroom", note: "Every agency and agent, live" },
+    { id: "reports", label: "Reports from Hermes", note: "Hourly and end-of-day, to you" },
     { id: "floor", label: "Trading floor", note: "Committees stock by stock, order tape" },
     { id: "journal", label: "Trade journal", note: "Why each trade, where P&L came from" },
     { id: "fund", label: "Command center", note: "Autopilot paper fund" },
