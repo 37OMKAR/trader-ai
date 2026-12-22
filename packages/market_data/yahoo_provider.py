@@ -177,11 +177,17 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
 
             try:
                 d = await asyncio.to_thread(_fetch)
-            except Exception as exc:
-                raise MarketDataUnavailable(f"Yahoo quote failed for {sym} ({ticker}): {exc}") from exc
+            except Exception:  # noqa: BLE001 — fall through to the Decodo backup
+                d = {k: None for k in ("last_price", "prev_close", "open", "high", "low", "volume", "high_52w", "low_52w")}
             last = _f(d["last_price"])
-            if not last or last <= 0:
-                raise MarketDataUnavailable(f"No live price from Yahoo for {sym} ({ticker})")
+            provider_used = "yahoo"
+            if not last or last <= 0:  # Yahoo throttled or empty: fall back to Decodo (Google Finance)
+                from packages.market_data.decodo_quote import quote as decodo_quote
+                b = await decodo_quote(sym, market_of(sym))
+                if not b:
+                    raise MarketDataUnavailable(f"No live price from Yahoo or Decodo for {sym} ({ticker})")
+                last, provider_used = b["last_price"], "decodo"
+                d = {**{k: None for k in d}, "prev_close": b["prev_close"]}
             prev = _f(d["prev_close"], last) or last
             chg = round(last - prev, 2)
             info = stock_info(sym)
@@ -200,7 +206,7 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                 high_52w=round(_f(d["high_52w"]), 2) if _f(d["high_52w"]) else None,
                 low_52w=round(_f(d["low_52w"]), 2) if _f(d["low_52w"]) else None,
                 timestamp=datetime.now(IST_TIMEZONE),
-                provider=self.provider_name,
+                provider=self.provider_name if provider_used == "yahoo" else "decodo-google-finance",
             )
 
         return await self._cache.get_or_load(f"quote:{ticker}", _QUOTE_TTL, _load)

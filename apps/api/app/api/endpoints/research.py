@@ -25,3 +25,11 @@ async def web_search_check(q: str = "NIFTY 50 today", news: bool = True):
     res = await web_research.web_search(q, 5, news=news)
     return {"provider": web_research.provider_name(), "configured": web_research.configured(),
             "results": res, "working": bool(res), "error": None if res else web_research.LAST_ERROR.get("decodo")}
+
+
+@router.get("/backup-quote", dependencies=[Depends(require_api_key)])
+async def backup_quote(symbol: str):
+    """Check the Decodo (Google Finance) backup price feed for one symbol."""
+    from packages.market_data.decodo_quote import LAST, quote
+    from packages.market_data.universe import market_of
+    return {"symbol": symbol, "decodo": await quote(symbol.upper(), market_of(symbol.upper())), "debug": LAST}

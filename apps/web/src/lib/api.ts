@@ -63,6 +63,8 @@ export const api = {
   floor: () => get(`/sentinel/floor`),
   brains: () => get(`/brains`),
   reports: () => get<J[]>(`/sentinel/reports`),
+  golive: () => get(`/sentinel/golive`),
+  transcripts: () => get(`/sentinel/transcripts`),
   reportNow: (m: Market) => post(`/sentinel/reports?market=${m}`),
   setBrain: (agent: string, tier: string) => post(`/brains`, { agent, tier }),
   chartReader: (on: boolean) => post(`/brains/chart-reader`, { on }),

@@ -106,3 +106,19 @@ async def web_search(query: str, limit: int = 5, news: bool = False) -> List[Dic
         from agents.tinyfish_client import TinyFishClient
         return await TinyFishClient().search(query, limit)
     return []
+
+
+_MOOD: Dict[str, Any] = {}
+
+
+async def market_mood(market: str) -> List[Dict[str, Any]]:
+    """Today's market-wide sentiment headlines (cached 30 min per market), via Decodo/Google News."""
+    import time
+    hit = _MOOD.get(market)
+    if hit and time.time() - hit[0] < 1800:
+        return hit[1]
+    q = "stock market today Wall Street S&P 500 Nasdaq" if market == "US" else "Sensex Nifty today market sentiment FII"
+    res = await web_search(q, limit=8, news=True)
+    if res:
+        _MOOD[market] = (time.time(), res)
+    return res

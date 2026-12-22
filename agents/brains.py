@@ -47,6 +47,8 @@ ROSTER: List[tuple] = [
     ("Chief Multibagger Strategist", "deep", "Weighs the 12 lenses, sets honest long-term odds"),
     ("Multibagger lens analysts", "fast", "The 12 investor-style lenses on each finalist"),
     ("Backtest Chief Auditor", "deep", "Writes the independent audit opinion"),
+    ("Chief Risk Officer", "deep", "Reviews the whole firm's risk for the board pack"),
+    ("Post-Mortem Analyst", "fast", "Audits each closed trade: process vs result, lesson for memory"),
     ("Strategy Engineer", "flash", "Turns a plain-English idea into strategy rules"),
 ]
 _MB_LENS_SUFFIXES = ("Analyst", "Hunter", "Specialist", "(Wipeout Risk)")

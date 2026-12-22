@@ -96,3 +96,4 @@ Thumbs.db
 # Generated at runtime (reports, audio, video, firm memory)
 artifacts/
 .pytest-cache/
+*.tsbuildinfo

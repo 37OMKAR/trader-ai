@@ -53,10 +53,30 @@ DEFAULTS: Dict[str, Any] = {
 PAPER_USER = "public"
 CASES_DIR = Path(os.getenv("CASES_DIR", "artifacts/committee"))
 REPORTS_DIR = Path(os.getenv("REPORTS_DIR", "artifacts/reports"))
+TRANSCRIPTS_DIR = Path(os.getenv("TRANSCRIPTS_DIR", "artifacts/transcripts"))
 LOG_PATH = Path(os.getenv("SENTINEL_LOG_PATH", "artifacts/memory/sentinel_log.jsonl"))
 
 
-def _save_case(r: Dict[str, Any], summary: Dict[str, Any]) -> None:
+def _case_markdown(r: Dict[str, Any], summary: Dict[str, Any], chat: List[Dict[str, Any]]) -> str:
+    t, pm = r.get("trade_proposal") or {}, r.get("portfolio_decision") or {}
+    cur = "$" if str(r.get("symbol", "")).endswith(".US") else "₹"
+    L = [f"# Committee — {str(r.get('symbol', '')).replace('.US', '')} ({r.get('company_name', '')}) — {str(summary.get('started_at', ''))[:16].replace('T', ' ')}",
+         "", f"Decision `{r.get('decision_id')}` · **{t.get('action')}** · portfolio manager **{pm.get('decision')}**"
+         f"{' · order ' + str(summary.get('paper')) if summary.get('paper') else ''}", "",
+         f"- Entry {cur}{t.get('entry_price')} · stop {t.get('stop_loss')} · target {t.get('target_1')} / {t.get('target_2')} · confidence {t.get('confidence')}",
+         f"- Live price at the start: {cur}{(r.get('quote') or {}).get('last_price')} · regime {(r.get('market_regime') or {}).get('regime')}", "",
+         "## The discussion", ""]
+    for e in chat:
+        msg = str(e.get("message", "")).replace("\n", "\n  ")
+        L.append(f"- `{str(e.get('time', ''))[11:19]}` **{e.get('agent', '?')}**: {msg}")
+    L += ["", "## Trader's rationale", "", str(t.get("rationale") or "—"), "",
+          "## Portfolio manager's memo", "", str(pm.get("executive_memo") or "—"), ""]
+    if r.get("hermes_executive_briefing"):
+        L += ["## Hermes briefing", "", str(r["hermes_executive_briefing"]), ""]
+    return "\n".join(L)
+
+
+def _save_case(r: Dict[str, Any], summary: Dict[str, Any], chat: Optional[List[Dict[str, Any]]] = None) -> None:
     """Keep the committee's complete reasoning for a decision, so every trade can be audited later."""
     try:
         CASES_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,6 +88,10 @@ def _save_case(r: Dict[str, Any], summary: Dict[str, Any]) -> None:
         tmp = CASES_DIR / f"{r['decision_id']}.json.tmp"
         tmp.write_text(json.dumps(case, default=str, indent=1), encoding="utf-8")
         tmp.replace(CASES_DIR / f"{r['decision_id']}.json")
+        md_dir = CASES_DIR / "md" / str(summary.get("started_at", ""))[:10]
+        md_dir.mkdir(parents=True, exist_ok=True)
+        (md_dir / f"{str(r.get('symbol', '')).replace('.US', '-US').replace('&', 'and')}-{r['decision_id']}.md").write_text(
+            _case_markdown(r, summary, chat or []), encoding="utf-8")
     except Exception:  # noqa: BLE001 — never block trading on an archive write
         logger.exception("could not save committee case")
 PAPER_USERS = {"IN": "public", "US": "public_us"}
@@ -112,8 +136,27 @@ class Sentinel:
                     LOG_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
             else:
                 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            self._backfill_transcripts()
         except (OSError, ValueError):
             logger.warning("sentinel log unreadable; starting a fresh transcript")
+
+    def _backfill_transcripts(self) -> None:
+        """Write a floor transcript for any day in the saved log that has none yet."""
+        days: Dict[str, List[Dict[str, Any]]] = {}
+        for ev in self.state["log"]:
+            if ev.get("kind") != "thinking" and ev.get("time"):
+                days.setdefault(str(ev["time"])[:10], []).append(ev)
+        TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        for day, evs in days.items():
+            f = TRANSCRIPTS_DIR / f"{day}-floor.md"
+            if f.exists():
+                continue
+            lines = [f"# Trading floor transcript — {day}", "", "_Everything the firm's agents said, in order. Paper trading._", ""]
+            for ev in evs:
+                sym = f" · {str(ev['symbol']).replace('.US', '')}" if ev.get("symbol") else ""
+                msg = str(ev.get("message", "")).replace("\n", "\n  ")
+                lines.append(f"- `{str(ev['time'])[11:19]}` **{ev.get('agent', '?')}**{sym}: {msg}")
+            f.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _load(self) -> None:
         if self.path.exists():
@@ -163,7 +206,8 @@ class Sentinel:
                 v = [s.strip().upper() for s in (v if isinstance(v, list) else str(v).split(",")) if s.strip()][:10]
             if k == "interval_minutes":
                 try:
-                    v = max(15, min(int(v), 24 * 60))
+                    v = int(v)
+                    v = 0 if v <= 0 else max(5, min(v, 24 * 60))  # 0 = continuous: next cycle starts as soon as one ends
                 except (TypeError, ValueError):
                     raise ValueError("interval_minutes must be a whole number")
             if k == "universe_mode" and v not in ("scan", "watchlist"):
@@ -175,12 +219,12 @@ class Sentinel:
                     raise ValueError("day_max_entries_per_stock must be a whole number")
             if k == "parallel_committees":
                 try:
-                    v = max(1, min(int(v), 6))
+                    v = max(1, min(int(v), 20))
                 except (TypeError, ValueError):
                     raise ValueError("parallel_committees must be a whole number")
             if k == "scan_per_bucket":
                 try:
-                    v = max(1, min(int(v), 5))
+                    v = max(1, min(int(v), 20))
                 except (TypeError, ValueError):
                     raise ValueError("scan_per_bucket must be a whole number")
             if k == "max_holding_days":
@@ -220,6 +264,16 @@ class Sentinel:
         try:  # the transcript survives restarts
             with open(LOG_PATH, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(ev, default=str) + "\n")
+            if ev.get("kind") != "thinking":  # human-readable daily record of the floor
+                TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+                day_md = TRANSCRIPTS_DIR / f"{str(ev['time'])[:10]}-floor.md"
+                new = not day_md.exists()
+                with open(day_md, "a", encoding="utf-8") as fh:
+                    if new:
+                        fh.write(f"# Trading floor transcript — {str(ev['time'])[:10]}\n\n_Everything the firm's agents said, in order. Paper trading._\n\n")
+                    sym = f" · {str(ev['symbol']).replace('.US', '')}" if ev.get("symbol") else ""
+                    msg = str(ev.get("message", "")).replace("\n", "\n  ")
+                    fh.write(f"- `{str(ev['time'])[11:19]}` **{ev.get('agent', '?')}**{sym}{' (error)' if ev.get('kind') == 'error' else ''}: {msg}\n")
         except OSError:
             pass
         self.state["log"].append(ev)
@@ -265,6 +319,8 @@ class Sentinel:
                     await self._eod_review(now)
                     if not (self._mb_task and not self._mb_task.done()):
                         self._mb_task = asyncio.create_task(self._weekend_multibagger(now))
+                if self._due(datetime.now(IST_TIMEZONE)):
+                    continue  # continuous mode: no gap between cycles
                 self._wake.clear()
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=60)
@@ -332,7 +388,11 @@ class Sentinel:
                 self.state["current_symbol"] = sym
                 started = datetime.now(IST_TIMEZONE).isoformat()
 
+                chat: List[Dict[str, Any]] = []
+
                 async def on_event(ev: Dict[str, Any], _sym=sym) -> None:
+                    if ev.get("kind") != "thinking":
+                        chat.append({"time": datetime.now(IST_TIMEZONE).isoformat(), **{k: v for k, v in ev.items() if k != "data"}})
                     await self._log({**ev, "symbol": _sym})
 
                 try:
@@ -349,7 +409,7 @@ class Sentinel:
                     self.state["runs"].append(summary)
                     self.state["runs"] = self.state["runs"][-100:]
                     self._save()
-                    _save_case(r, summary)
+                    _save_case(r, summary, chat)
                     if summary["paper"]:
                         await self._log({"agent": "Execution Desk", "stage": "order", "symbol": sym,
                                          "message": f"Paper order {summary['paper']}: {t['action']} {sym.replace('.US', '')} at "
@@ -372,7 +432,7 @@ class Sentinel:
         self.state["activity"] = "idle"
         self.state["current_symbol"] = None
         await self._log({"agent": "Sentinel", "stage": "sentinel",
-                         "message": f"Cycle complete. Next in {self.config['interval_minutes']} min."})
+                         "message": "Cycle complete. Starting the next one now." if not self.config['interval_minutes'] else f"Cycle complete. Next in {self.config['interval_minutes']} min."})
 
     async def _fast_loop(self) -> None:
         """Every minute, independent of the (slow) committee cycle: swing-fund exits at stop/target/time,
@@ -449,6 +509,86 @@ class Sentinel:
             "scanner_today": scans, "intraday_vetoes": vetoes,
             "agent_activity_today": dict(sorted(agents_today.items(), key=lambda kv: -kv[1])[:25]),
         }
+        # ── agency scorecards: what each did and how its calls are doing ──────────────────────────
+        open_px = {p.get("symbol"): p for p in summ.get("positions", [])}
+        bought = [r for r in decisions if r.get("paper") == "FILLED"]
+        facts["agency_scorecards"] = {
+            "Market Scanner": {"scans": len(scans), "stocks_sent_to_committee": len(decisions)},
+            "Committees": {
+                "decisions": len(decisions),
+                "by_action": {a: sum(1 for r in decisions if r.get("action") == a) for a in ("BUY", "SELL", "HOLD")},
+                "approved_and_filled": len(bought),
+                "filled_positions_now": [{"symbol": r["symbol"], "confidence": r.get("confidence"),
+                                          "unrealized_pnl": (open_px.get(r["symbol"]) or {}).get("unrealized_pnl"),
+                                          "unrealized_pnl_pct": (open_px.get(r["symbol"]) or {}).get("unrealized_pnl_pct")}
+                                         for r in bought]},
+            "Day-Trading Desk": facts["day_desk_today"],
+            "Intraday Risk Officer": {"vetoes": len(vetoes)},
+        }
+        full = kind in ("close", "now")
+        risk_view = audit_view = None
+        postmortems: List[Dict[str, Any]] = []
+        if full:
+            from services.postmortem import day_postmortems
+            await self._log({"agent": "Post-Mortem Analyst", "stage": "report", "kind": "thinking",
+                             "message": "Auditing and replay-testing every trade closed today…"})
+            try:
+                postmortems = await day_postmortems(market, day, LLMClient())
+            except Exception as exc:  # noqa: BLE001
+                await self._log({"agent": "Post-Mortem Analyst", "stage": "report", "kind": "error",
+                                 "message": f"post-mortems failed: {exc}"[:300]})
+            if postmortems:
+                verdicts: Dict[str, int] = {}
+                for p in postmortems:
+                    verdicts[p["review"].get("verdict", "?")] = verdicts.get(p["review"].get("verdict", "?"), 0) + 1
+                await self._log({"agent": "Post-Mortem Analyst", "stage": "report",
+                                 "message": f"{len(postmortems)} trades reviewed: " + ", ".join(f"{v} {k}" for k, v in verdicts.items())
+                                            + ". Lessons saved to firm memory."})
+            facts["trade_postmortems"] = [{"symbol": p["trade"]["symbol"], "side": p["trade"]["side"], "pnl": p["trade"].get("pnl"),
+                                           "exit": p["trade"].get("exit_reason"), "verdict": p["review"].get("verdict"),
+                                           "wrong": p["review"].get("what_went_wrong"), "right": p["review"].get("what_went_right"),
+                                           "lesson": p["review"].get("lesson"),
+                                           "replay_expectancy_R": p["replay"].get("expectancy_R"),
+                                           "replay_win_rate_pct": p["replay"].get("win_rate_pct")} for p in postmortems]
+        audit_metrics = None
+        if full:
+            llm = LLMClient()
+
+            async def risk_review() -> str:
+                return await llm.generate(
+                    "You are the Chief Risk Officer of an AI paper-trading firm, independent of the trading desks. "
+                    "Review today's facts and report to the board: exposure and concentration (by stock and sector), "
+                    "position sizes against limits, losses and their causes, costs vs edge, any rule that was bent, "
+                    "and 3 concrete risk actions for tomorrow. Be specific and critical; use only the facts.",
+                    json.dumps(facts, default=str)[:20000], temperature=0.2, agent="Chief Risk Officer")
+
+            async def audit_review() -> Any:
+                from services.backtest_agency.agency import BacktestAgency, latest_report
+                rep = latest_report()
+                if not rep or str(rep.get("generated_at", ""))[:10] != day:
+                    rep = await BacktestAgency(llm=llm).run()
+                return rep
+            results = await asyncio.gather(risk_review(), audit_review(), return_exceptions=True)
+            risk_view = results[0] if isinstance(results[0], str) else f"Risk review unavailable: {results[0]}"
+            if isinstance(results[1], dict):
+                audit_metrics = {k: results[1].get(k) for k in ("generated_at", "counts", "metrics", "agent_scorecard",
+                                                                 "ml_predictions", "paper_fund")}
+                try:
+                    audit_view = await llm.generate(
+                        "You are the Chief Auditor of an independent audit team. You did not make any of these calls. "
+                        "Using the audit metrics (every past call graded against later prices, costs included) and today's "
+                        "facts, give the board your view: which agencies' calls are proving right or wrong, win rates, "
+                        "alpha vs the index, which agent's track record is weakest, whether today's activity was sound, "
+                        "and what you would stop or change. Be blunt and use numbers.",
+                        json.dumps({"audit": audit_metrics, "today": facts}, default=str)[:24000],
+                        temperature=0.2, agent="Backtest Chief Auditor")
+                except Exception as exc:  # noqa: BLE001
+                    audit_view = f"Audit opinion unavailable: {exc}"
+            else:
+                audit_view = f"Audit run unavailable: {results[1]}"
+            facts["risk_team_view"] = risk_view
+            facts["audit_team_view"] = audit_view
+
         text = await LLMClient().generate(
             "You are Hermes, head of an AI paper-trading firm, reporting to the owner (your boss). Write the report in "
             "plain, direct English with these sections, each short:\n"
@@ -458,13 +598,25 @@ class Sentinel:
             "4. What worked and what lost money, with the reason from the facts.\n"
             "5. Open risk now.\n"
             "6. Plan for the next session, and any decision you need from the boss.\n"
+            "If the facts include the risk team's and audit team's views, respond to their findings in section 6: "
+            "say which you accept and what you will change.\n"
             "Use only the facts given; say when something is not in them. Paper money; not investment advice.",
             json.dumps(facts, default=str)[:20000], temperature=0.3, agent="Hermes")
         rep = {"id": f"{day}-{market}-{kind}-{now.strftime('%H%M')}", "market": market, "kind": kind,
-               "created_at": now.isoformat(), "text": text, "facts": facts}
+               "created_at": now.isoformat(), "text": text, "risk_view": risk_view, "audit_view": audit_view,
+               "scorecards": facts["agency_scorecards"], "audit_metrics": audit_metrics, "facts": facts}
+        rep["postmortems"] = postmortems
         try:
             REPORTS_DIR.mkdir(parents=True, exist_ok=True)
             (REPORTS_DIR / f"{rep['id']}.json").write_text(json.dumps(rep, default=str, indent=1), encoding="utf-8")
+            if full:
+                from services.postmortem import markdown
+                md_dir = REPORTS_DIR / "md"
+                md_dir.mkdir(parents=True, exist_ok=True)
+                md_path = md_dir / f"{rep['id']}.md"
+                md_path.write_text(markdown(rep), encoding="utf-8")
+                rep["markdown_file"] = str(md_path)
+                (REPORTS_DIR / f"{rep['id']}.json").write_text(json.dumps(rep, default=str, indent=1), encoding="utf-8")
         except OSError:
             logger.exception("could not save report")
         label = {"hourly": "hourly report", "close": "end-of-day report", "now": "report"}[kind]

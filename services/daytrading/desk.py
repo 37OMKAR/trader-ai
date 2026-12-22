@@ -62,6 +62,14 @@ AI_GATE = True                      # overridden by the Sentinel setting day_ai_
 GATE_SCHEMA = """{"decision": "TAKE | SKIP", "reason": "one or two sentences citing the readings or a headline"}"""
 
 
+def _lessons(sym: str) -> List[str]:
+    try:
+        from agents.firm_brain import get_firm_memory
+        return [f"[{l.get('symbol')}] {l.get('lesson')}" for l in get_firm_memory().lessons(sym, 5) if l.get("lesson")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 async def ai_gate(sym: str, side: str, snap: Dict[str, Any]) -> Dict[str, Any]:
     """Intraday Risk Officer: a fast LongCat check of a rule signal against context the rules can't see."""
     from agents.llm_provider import LLMClient, LLMUnavailableError
@@ -77,7 +85,8 @@ async def ai_gate(sym: str, side: str, snap: Dict[str, Any]) -> Dict[str, Any]:
             "Approve (TAKE) unless you see a concrete reason the trade is likely to fail today: results or a "
             "board meeting due, fresh news that contradicts the direction, a move that is already stretched far "
             "from VWAP, or a circuit-limit risk. Do not veto just because the future is uncertain.",
-            json.dumps({"symbol": sym, "side": side, "readings": snap, "headlines": heads}, default=str),
+            json.dumps({"symbol": sym, "side": side, "readings": snap, "headlines": heads,
+                        "lessons_from_past_trades": _lessons(sym)}, default=str),
             GATE_SCHEMA, temperature=0.1, agent="Intraday Risk Officer", deep=False)
         d = str(out.get("decision", "TAKE")).upper()
         return {"decision": "SKIP" if d.startswith("SKIP") else "TAKE", "reason": str(out.get("reason", ""))[:300],
@@ -231,7 +240,7 @@ class DayDesk:
         b["open"][sym] = pos
         b["trades"].append({k: pos[k] for k in ("trade_id", "symbol", "side", "quantity", "entry_price", "entry_time",
                                                 "stop", "target", "why", "industry", "plan", "signal")} | {"exit_price": None})
-        b["trades"] = b["trades"][-1000:]
+        b["trades"] = b["trades"][-5000:]
         self._day(market, now.date().isoformat())["traded"].append(sym)
         return pos
 

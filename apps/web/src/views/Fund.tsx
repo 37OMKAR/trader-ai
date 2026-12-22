@@ -132,7 +132,7 @@ export default function FundView() {
             <div className="mt-1 text-xs text-muted">{x.market_session}{x.market_open ? "" : " (NSE closed)"}</div>
           </div>
           <Stat label="Last cycle" value={when(x.last_cycle_at).slice(11) || "—"} sub={when(x.last_cycle_at).slice(0, 10)} />
-          <Stat label="Next cycle" value={x.next_cycle_at ? when(x.next_cycle_at).slice(11) : "on start"} sub={`every ${cfg.interval_minutes} min in market hours`} />
+          <Stat label="Next cycle" value={x.next_cycle_at ? when(x.next_cycle_at).slice(11) : "on start"} sub={cfg.interval_minutes ? `every ${cfg.interval_minutes} min in market hours` : "non-stop in market hours"} />
           <Stat label="LongCat tokens today" value={tb ? `${(tb.today / 1000).toFixed(0)}k` : "—"}
             sub={tb ? `of ${(tb.daily_limit / 1e6).toFixed(1)}M daily · ${(tb.remaining / 1e6).toFixed(1)}M left in total` : ""} />
         </section>
@@ -189,7 +189,7 @@ export default function FundView() {
                 Committee cycle every
                 <select className="field mt-1" value={cfg.interval_minutes}
                   onChange={(e) => act(() => api.sentinelConfig({ interval_minutes: Number(e.target.value) }))}>
-                  {[15, 30, 45, 60, 120].map((m) => <option key={m} value={m}>{m} minutes</option>)}
+                  {[0, 15, 30, 45, 60, 120].map((m) => <option key={m} value={m}>{m ? `${m} minutes` : "Non-stop (back to back)"}</option>)}
                 </select>
               </label>
               <Toggle checked={cfg.auto_paper_trade} label="Place paper orders on approval"

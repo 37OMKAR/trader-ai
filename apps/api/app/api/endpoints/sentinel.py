@@ -228,7 +228,8 @@ async def reports(limit: int = Query(30, ge=1, le=200)):
     for f in files:
         try:
             r = _json.loads(f.read_text(encoding="utf-8"))
-            out.append({k: r.get(k) for k in ("id", "market", "kind", "created_at", "text")})
+            out.append({k: r.get(k) for k in ("id", "market", "kind", "created_at", "text", "risk_view", "audit_view",
+                                               "scorecards", "audit_metrics", "postmortems", "markdown_file")})
         except (OSError, ValueError):
             continue
     return out
@@ -241,4 +242,113 @@ async def report_now(market: str = Query("IN")):
     if m not in ("IN", "US"):
         raise HTTPException(400, "market must be IN or US")
     r = await sentinel.report(m, "now")
-    return {k: r[k] for k in ("id", "market", "kind", "created_at", "text")}
+    return {k: r.get(k) for k in ("id", "market", "kind", "created_at", "text", "risk_view", "audit_view", "scorecards")}
+
+
+@router.get("/reports/{report_id}/markdown")
+async def report_markdown(report_id: str):
+    """The full board pack as a Markdown file (for review, sharing and training)."""
+    from fastapi.responses import PlainTextResponse
+    from agents.sentinel import REPORTS_DIR
+    if not all(ch.isalnum() or ch in "-_" for ch in report_id):
+        raise HTTPException(400, "bad report id")
+    p = REPORTS_DIR / "md" / f"{report_id}.md"
+    if not p.exists():
+        raise HTTPException(404, "No Markdown file for that report (only board packs have one).")
+    return PlainTextResponse(p.read_text(encoding="utf-8"), media_type="text/markdown",
+                             headers={"Content-Disposition": f'attachment; filename="{report_id}.md"'})
+
+
+GOLIVE = {"min_trades": 500, "min_win_rate_pct": 55.0, "min_profit_factor": 1.0, "max_drawdown_pct": 5.0,
+          "token_cost_inr_per_million": 600 / 53}
+
+
+def _desk_stats(trades: list, capital: float) -> dict:
+    """trades: [{'time': iso, 'pnl': float}] closed trades, oldest first."""
+    n = len(trades)
+    wins = [t["pnl"] for t in trades if t["pnl"] > 0]
+    losses = [-t["pnl"] for t in trades if t["pnl"] <= 0]
+    net = round(sum(t["pnl"] for t in trades), 2)
+    eq, peak, dd = 0.0, 0.0, 0.0
+    for t in trades:
+        eq += t["pnl"]
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    weeks: dict = {}
+    for t in trades:
+        from datetime import date as _d
+        y, w, _ = _d.fromisoformat(str(t["time"])[:10]).isocalendar()
+        k = f"{y}-W{w:02d}"
+        wk = weeks.setdefault(k, {"week": k, "trades": 0, "wins": 0, "net": 0.0})
+        wk["trades"] += 1
+        wk["wins"] += 1 if t["pnl"] > 0 else 0
+        wk["net"] = round(wk["net"] + t["pnl"], 2)
+    for wk in weeks.values():
+        wk["win_rate_pct"] = round(100 * wk["wins"] / wk["trades"], 1) if wk["trades"] else None
+    pf = round(sum(wins) / sum(losses), 2) if losses and sum(losses) > 0 else (None if not wins else 99.0)
+    wr = round(100 * len(wins) / n, 1) if n else None
+    checks = {
+        "trades": {"value": n, "target": f">= {GOLIVE['min_trades']}", "pass": n >= GOLIVE["min_trades"]},
+        "win_rate": {"value": wr, "target": f">= {GOLIVE['min_win_rate_pct']}%", "pass": wr is not None and wr >= GOLIVE["min_win_rate_pct"]},
+        "net_after_costs": {"value": net, "target": "> 0", "pass": net > 0},
+        "profit_factor": {"value": pf, "target": "> 1.0", "pass": pf is not None and pf > GOLIVE["min_profit_factor"]},
+        "max_drawdown_pct": {"value": round(100 * dd / capital, 2) if capital else None,
+                             "target": f"< {GOLIVE['max_drawdown_pct']}%", "pass": capital > 0 and 100 * dd / capital < GOLIVE["max_drawdown_pct"]},
+    }
+    return {"trades": n, "win_rate_pct": wr, "net_after_costs": net, "profit_factor": pf,
+            "avg_win": round(sum(wins) / len(wins), 2) if wins else None,
+            "avg_loss": round(-sum(losses) / len(losses), 2) if losses else None,
+            "checks": checks, "verdict": "PASS" if all(c["pass"] for c in checks.values()) else "NOT YET",
+            "weeks": sorted(weeks.values(), key=lambda w: w["week"])}
+
+
+@router.get("/golive")
+async def golive():
+    """Go-live scorecard per desk and market: 500+ trades, 55%+ win rate, positive after costs, PF > 1, DD < 5%."""
+    from agents import token_budget
+    from services.daytrading.desk import get_desk
+    from services.paper_trading.registry import get_account
+    out = {"targets": GOLIVE, "desks": []}
+    desk = get_desk()
+    for m, b in desk.book.items():  # the full book (up to 1,000 trades), not the 40 shown on screen
+        closed = [{"time": t.get("exit_time") or t["entry_time"], "pnl": t["pnl"]}
+                  for t in b["trades"] if t.get("exit_price") is not None and t.get("pnl") is not None]
+        out["desks"].append({"desk": "Day desk", "market": m, **_desk_stats(closed, b["capital"])})
+    for m, user in (("IN", "public"), ("US", "public_us")):
+        try:
+            acc = get_account(user)
+        except RuntimeError:
+            continue
+        closed = [{"time": o.get("timestamp"), "pnl": float(o["realized_pnl"])} for o in acc.trade_history
+                  if o.get("action") == "SELL" and o.get("realized_pnl") is not None]
+        out["desks"].append({"desk": "Swing fund", "market": m, **_desk_stats(closed, float(acc.initial_capital)),
+                             "open_positions": len(acc.positions)})
+    led = token_budget.status()
+    out["token_cost"] = {"tokens_billed_all_time": led.get("billed_all_time"),
+                         "inr_all_time": round((led.get("billed_all_time") or 0) / 1e6 * GOLIVE["token_cost_inr_per_million"], 2),
+                         "note": "₹600 for 53M tokens"}
+    return out
+
+
+@router.get("/transcripts")
+async def transcripts():
+    """Markdown records: the daily floor transcripts and every committee's discussion."""
+    from agents.sentinel import CASES_DIR, TRANSCRIPTS_DIR
+    days = sorted((p.name for p in TRANSCRIPTS_DIR.glob("*-floor.md")), reverse=True) if TRANSCRIPTS_DIR.exists() else []
+    cases = sorted((f"{p.parent.name}/{p.name}" for p in (CASES_DIR / "md").glob("*/*.md")), reverse=True) if (CASES_DIR / "md").exists() else []
+    return {"floor_days": days, "committees": cases[:500],
+            "folders": {"floor": str(TRANSCRIPTS_DIR.resolve()), "committees": str((CASES_DIR / "md").resolve())}}
+
+
+@router.get("/transcripts/file")
+async def transcript_file(path: str = Query(...)):
+    from fastapi.responses import PlainTextResponse
+    from agents.sentinel import CASES_DIR, TRANSCRIPTS_DIR
+    parts = path.split("/")
+    if not all(p and all(ch.isalnum() or ch in "-_.&" for ch in p) and ".." not in p for p in parts) or len(parts) > 2:
+        raise HTTPException(400, "bad path")
+    f = (TRANSCRIPTS_DIR / parts[0]) if len(parts) == 1 else (CASES_DIR / "md" / parts[0] / parts[1])
+    if not f.exists() or f.suffix != ".md":
+        raise HTTPException(404, "not found")
+    return PlainTextResponse(f.read_text(encoding="utf-8"), media_type="text/markdown",
+                             headers={"Content-Disposition": f'attachment; filename="{parts[-1]}"'})

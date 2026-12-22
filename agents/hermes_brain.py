@@ -142,12 +142,25 @@ class HermesSupervisorBrain:
 
         web_intel = []
         if conduct_web_research:
-            web_intel = await web_search(f"{room['company_name']} {sym} NSE latest results news", limit=5)
-            if web_intel and isinstance(room.get("news"), list):
+            from agents.web_research import market_mood
+            us = market_of(symbol) == "US"
+            name = room["company_name"]
+            news_hits, view_hits, mood = await _all(
+                web_search(f"{name} {sym} {'stock' if us else 'share NSE'} news", limit=6, news=True),
+                web_search(f"{name} {'stock' if us else 'share price'} target analyst view buy sell", limit=4),
+                market_mood(market_of(symbol)),
+            )
+            web_intel = (news_hits or []) + (view_hits or [])
+            if isinstance(room.get("news"), list):
                 room["news"] = room["news"] + [
                     {"title": w["title"], "summary": w.get("snippet"), "publisher": w.get("source"), "url": w.get("url")}
                     for w in web_intel
                 ]
+            room["market_mood"] = mood
+            await emit("0. Data room", "Web Researcher",
+                       f"Decodo: {len(news_hits or [])} fresh news hits and {len(view_hits or [])} analyst views on {name}; "
+                       f"{len(mood)} market-sentiment headlines for {'Wall Street' if us else 'Dalal Street'} today."
+                       if (web_intel or mood) else "Decodo returned nothing this time; using Yahoo news only.")
 
         # 1. Analysts (parallel)
         st1 = "1. Analysts"

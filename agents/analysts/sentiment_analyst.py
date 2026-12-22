@@ -35,6 +35,8 @@ class SentimentAnalystAgent(BaseAgent):
             "price_behaviour": {k: tech.get(k) for k in ("return_1w_pct", "return_1m_pct", "volume_vs_20d_avg", "rsi_14")},
             "options_positioning": options,
             "quote": data_room["quote"],
+            "market_wide_mood_today": [{"title": m.get("title"), "snippet": m.get("snippet")}
+                                       for m in (data_room.get("market_mood") or [])],
         }
         if not news and "unavailable" in options:
             inputs["note"] = "No headlines and no option data were available."
@@ -52,7 +54,8 @@ class SentimentAnalystAgent(BaseAgent):
             "headline_reads": out.get("headline_reads", [])[:8],
             "contrarian_risk": out.get("contrarian_risk"),
             "summary": out.get("summary", ""),
-            "data_source": "Yahoo Finance news + NSE option chain" if "unavailable" not in options else "Yahoo Finance news",
+            "data_source": ("Yahoo + Decodo web news" if any("Decodo" in str(n.get("publisher")) for n in news) else "Yahoo Finance news")
+                           + (" + NSE option chain" if "unavailable" not in options else ""),
         }
 
     async def _options_positioning(self, symbol: str) -> Dict[str, Any]:

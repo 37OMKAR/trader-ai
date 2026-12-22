@@ -96,7 +96,7 @@ export default function FloorView() {
           <section className="panel flex flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-sm">
             <span className="flex items-center gap-2"><span className={`inline-block h-2.5 w-2.5 rounded-full ${x.config.enabled ? "bg-gain" : "bg-faint"}`} />Autopilot {x.config.enabled ? "on" : "off"}</span>
             <span>Now: <span className="font-semibold">{x.activity}</span></span>
-            <span className="text-muted">{x.config.parallel_committees ?? 3} committees at a time · {x.config.scan_per_bucket} per size bucket · every {x.config.interval_minutes} min</span>
+            <span className="text-muted">{x.config.parallel_committees ?? 3} committees at a time · {x.config.scan_per_bucket} per size bucket · {x.config.interval_minutes ? `every ${x.config.interval_minutes} min` : "non-stop"}</span>
             <span className="text-muted">Day desk {x.config.day_trading ? "trading" : "off"}{x.config.day_ai_gate ? " with AI risk officer" : ""} · web research {x.config.web_research ? "on" : "off"}</span>
             {x.multibagger_running && <span className="font-semibold text-lapis">Multibagger desk at work ({x.multibagger_running})</span>}
           </section>
