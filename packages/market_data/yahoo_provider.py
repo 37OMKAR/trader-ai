@@ -175,12 +175,24 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                     "low_52w": g("year_low"),
                 }
 
-            try:
-                d = await asyncio.to_thread(_fetch)
-            except Exception:  # noqa: BLE001 — fall through to the Decodo backup
-                d = {k: None for k in ("last_price", "prev_close", "open", "high", "low", "volume", "high_52w", "low_52w")}
-            last = _f(d["last_price"])
+            d = None
             provider_used = "yahoo"
+            from packages.market_data import upstox
+            if upstox.configured() and market_of(sym) == "IN":  # official real-time exchange price first
+                try:
+                    u = (await upstox.ltp([sym])).get(sym)
+                    if u:
+                        d = {k: None for k in ("open", "high", "low", "high_52w", "low_52w")} | {
+                            "last_price": u["last_price"], "prev_close": u["prev_close"], "volume": u["volume"]}
+                        provider_used = "upstox"
+                except Exception as exc:  # noqa: BLE001 — Yahoo is the fallback
+                    logger.info("Upstox quote failed for %s: %s", sym, str(exc)[:120])
+            if d is None:
+                try:
+                    d = await asyncio.to_thread(_fetch)
+                except Exception:  # noqa: BLE001 — fall through to the Decodo backup
+                    d = {k: None for k in ("last_price", "prev_close", "open", "high", "low", "volume", "high_52w", "low_52w")}
+            last = _f(d["last_price"])
             if not last or last <= 0:  # Yahoo throttled or empty: fall back to Decodo (Google Finance)
                 from packages.market_data.decodo_quote import quote as decodo_quote
                 b = await decodo_quote(sym, market_of(sym))
@@ -206,16 +218,33 @@ class YahooFinanceMarketDataProvider(MarketDataProvider):
                 high_52w=round(_f(d["high_52w"]), 2) if _f(d["high_52w"]) else None,
                 low_52w=round(_f(d["low_52w"]), 2) if _f(d["low_52w"]) else None,
                 timestamp=datetime.now(IST_TIMEZONE),
-                provider=self.provider_name if provider_used == "yahoo" else "decodo-google-finance",
+                provider={"yahoo": self.provider_name, "upstox": "upstox"}.get(provider_used, "decodo-google-finance"),
             )
 
         return await self._cache.get_or_load(f"quote:{ticker}", _QUOTE_TTL, _load)
 
     async def get_quotes_bulk(self, symbols: List[str]) -> Dict[str, Quote]:
         """Live quotes for many symbols in one Yahoo call. Missing symbols are omitted."""
+        out: Dict[str, Quote] = {}
+        from packages.market_data import upstox
+        if upstox.configured():  # one Upstox call prices up to 500 Indian symbols in real time
+            try:
+                ins = [normalize_symbol(s) for s in symbols if market_of(normalize_symbol(s)) == "IN"]
+                for sym, u in (await upstox.ltp(ins)).items():
+                    chg = round(u["last_price"] - u["prev_close"], 2)
+                    out[sym] = Quote(symbol=sym, exchange=Exchange.NSE, company_name=(stock_info(sym) or {}).get("name"),
+                                     last_price=round(u["last_price"], 2), change=chg,
+                                     percent_change=round(chg / u["prev_close"] * 100, 2) if u["prev_close"] else 0.0,
+                                     open=round(u["last_price"], 2), high=round(u["last_price"], 2), low=round(u["last_price"], 2),
+                                     previous_close=round(u["prev_close"], 2), volume=int(u["volume"]),
+                                     timestamp=datetime.now(IST_TIMEZONE), provider="upstox")
+            except Exception as exc:  # noqa: BLE001
+                logger.info("Upstox bulk quotes failed: %s", str(exc)[:120])
+        symbols = [s for s in symbols if normalize_symbol(s) not in out]
+        if not symbols:
+            return out
         tickers = {to_yahoo(s): normalize_symbol(s) for s in symbols}
         frames = await self._bulk_daily(list(tickers.keys()), period="5d")
-        out: Dict[str, Quote] = {}
         for t, df in frames.items():
             sym = tickers[t]
             try:

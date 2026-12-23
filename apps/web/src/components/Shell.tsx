@@ -4,12 +4,13 @@ import React, { useEffect, useState } from "react";
 import { api, Market } from "@/lib/api";
 import { MARKET, useMarket } from "@/lib/market";
 
-export type PageId = "boardroom" | "reports" | "floor" | "journal" | "fund" | "daytrading" | "scanner" | "markets" | "signals" | "options" | "hermes" | "committee" | "multibagger" | "audit"
+export type PageId = "boardroom" | "company" | "live" | "futures" | "commodities" | "reports" | "floor" | "journal" | "fund" | "daytrading" | "scanner" | "markets" | "signals" | "options" | "hermes" | "committee" | "multibagger" | "audit"
   | "research" | "strategy" | "portfolio" | "settings";
 
 const NAV: { group: string; items: { id: PageId; label: string; note?: string }[] }[] = [
   { group: "Fund", items: [
     { id: "boardroom", label: "Boardroom", note: "Every agency and agent, live" },
+    { id: "company", label: "Company map", note: "Who is working, live flow" },
     { id: "reports", label: "Reports from Hermes", note: "Hourly and end-of-day, to you" },
     { id: "floor", label: "Trading floor", note: "Committees stock by stock, order tape" },
     { id: "journal", label: "Trade journal", note: "Why each trade, where P&L came from" },
@@ -18,10 +19,13 @@ const NAV: { group: string; items: { id: PageId; label: string; note?: string }[
     { id: "portfolio", label: "Portfolio", note: "Positions, risk, alerts" },
   ] },
   { group: "Markets", items: [
+    { id: "live", label: "Live market", note: "Breadth, sectors, movers, live" },
+    { id: "futures", label: "Futures & OI", note: "Build-up across all F&O" },
+    { id: "commodities", label: "Commodities", note: "Gold, silver, crude, MCX" },
     { id: "scanner", label: "Market scanner", note: "Every large, mid, small cap" },
     { id: "markets", label: "Markets", note: "Indices, stocks, sectors" },
     { id: "signals", label: "Signals", note: "Trained model, honest score" },
-    { id: "options", label: "Options chain", note: "NSE F&O" },
+    { id: "options", label: "Options chain", note: "OI, Greeks, PCR, max pain" },
   ] },
   { group: "Agents", items: [
     { id: "hermes", label: "Ask Hermes", note: "Chief agent chat" },

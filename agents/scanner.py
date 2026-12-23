@@ -57,6 +57,7 @@ US_LISTS = [
 ]
 BENCH = {"IN": "^NSEI", "US": "^GSPC"}
 MIN_ADTV = {"IN": 5e7, "US": 1e7}          # ₹5 crore / $10 million a day
+SP500_BACKUP = "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv"
 MIN_PRICE = {"IN": 20.0, "US": 5.0}
 SCAN_TTL = 25 * 60                         # a scan is reused for 25 minutes
 WEIGHTS = {"mom_12_1": 0.40, "rel_3m": 0.25, "near_high": 0.20, "vol_surge": 0.15}
@@ -80,7 +81,9 @@ async def universe(market: str) -> Tuple[List[Dict[str, str]], str]:
     got: List[str] = []
     row = re.compile(r"<tr>\s*<td[^>]*>\s*(?:<a[^>]*>)?([A-Z][A-Z.\-]{0,6})(?:</a>)?\s*</td>\s*<td[^>]*>\s*(?:<a[^>]*>)?([^<]{2,80})", re.S)
     lists = US_LISTS if market == "US" else IN_LISTS
-    headers = {"User-Agent": "Mozilla/5.0 (research; trader-pro)", "Accept": "text/csv,text/html,*/*"}
+    # Wikimedia refuses generic agents: identify the app and a contact, as its user-agent policy asks
+    headers = {"User-Agent": "TraderPro/1.0 (https://github.com/37OMKAR/trader-ai; 37omkar@users.noreply.github.com) httpx",
+               "Accept": "text/csv,text/html,*/*"}
     async with httpx.AsyncClient(timeout=30, headers=headers, follow_redirects=True) as c:
         for bucket, name, url in lists:
             try:
@@ -105,6 +108,21 @@ async def universe(market: str) -> Tuple[List[Dict[str, str]], str]:
                 got.append(f"{name} ({n})")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("scanner list %s failed: %s", name, str(exc)[:160])
+                if market == "US" and bucket == "large":  # backup: the S&P 500 list kept on GitHub (datasets project)
+                    try:
+                        r = await c.get(SP500_BACKUP)
+                        r.raise_for_status()
+                        n = 0
+                        for rec in csv.DictReader(io.StringIO(r.text)):
+                            sym = us_symbol((rec.get("Symbol") or "").strip().upper())
+                            if sym and sym not in stocks:
+                                stocks[sym] = {"symbol": sym, "name": (rec.get("Security") or "").strip(), "bucket": bucket,
+                                               "index": name, "industry": (rec.get("GICS Sector") or "").strip()}
+                                n += 1
+                        if n >= 400:
+                            got.append(f"{name} ({n}, GitHub backup)")
+                    except Exception as exc2:  # noqa: BLE001
+                        logger.warning("S&P 500 backup list failed: %s", str(exc2)[:160])
     if len(got) < len(lists):
         if path.exists():  # an older complete list beats a partial one
             d = json.loads(path.read_text(encoding="utf-8"))

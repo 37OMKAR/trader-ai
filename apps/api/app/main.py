@@ -30,6 +30,7 @@ from apps.api.app.api.endpoints.hermes import router as hermes_router
 from apps.api.app.api.endpoints.backtest_agency import router as backtest_agency_router
 from apps.api.app.api.endpoints.multibagger import router as multibagger_router
 from apps.api.app.api.endpoints.connections import router as connections_router
+from apps.api.app.api.endpoints.live import router as live_router
 from apps.api.app.api.endpoints.brains import router as brains_router
 from agents.llm_provider import LLMUnavailableError
 from packages.market_data.errors import MarketDataUnavailable
@@ -175,6 +176,7 @@ app.include_router(hermes_router, prefix=settings.API_V1_STR)
 app.include_router(backtest_agency_router, prefix=settings.API_V1_STR)
 app.include_router(multibagger_router, prefix=settings.API_V1_STR)
 app.include_router(connections_router, prefix=settings.API_V1_STR)
+app.include_router(live_router, prefix=settings.API_V1_STR)
 app.include_router(brains_router, prefix=settings.API_V1_STR)
 
 

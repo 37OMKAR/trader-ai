@@ -47,8 +47,9 @@ DEFAULTS: Dict[str, Any] = {
     "day_include_small_caps": True,     # intraday universe also covers the most liquid small caps
     "day_ai_gate": True,                # LongCat Flash risk officer can veto each intraday signal
     "daily_multibagger": True,          # multibagger desk after each market's close on trading days
-    "offhours_research": True,          # between sessions keep researching the next session's candidates (no orders)
+    "offhours_research": False,         # off by default: when no market is open the committees rest (saves tokens)
     "offhours_interval_minutes": 30,
+    "day_force_all_desks": False,
 }
 PAPER_USER = "public"
 CASES_DIR = Path(os.getenv("CASES_DIR", "artifacts/committee"))
@@ -122,6 +123,8 @@ class Sentinel:
         self._task: Optional[asyncio.Task] = None
         self._fast: Optional[asyncio.Task] = None
         self._mb_task: Optional[asyncio.Task] = None
+        self._exit_task: Optional[asyncio.Task] = None
+        self._lab_task: Optional[asyncio.Task] = None
         self._load_log()
         self._wake = asyncio.Event()
         self._load()
@@ -164,7 +167,7 @@ class Sentinel:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
                 self.config.update(saved.get("config", {}))
                 for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
-                          "weekend_mb", "eod_review", "hourly_report"):
+                          "weekend_mb", "eod_review", "hourly_report", "morning", "plans"):
                     if k in saved.get("state", {}):
                         self.state[k] = saved["state"][k]
             except (ValueError, OSError):
@@ -174,7 +177,7 @@ class Sentinel:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         data = {"config": self.config,
                 "state": {k: self.state.get(k) for k in ("last_cycle_at", "last_daily_at", "last_audit_at", "last_audit_attempt", "runs", "reviewed",
-                                                 "weekend_mb", "eod_review", "hourly_report")}}
+                                                 "weekend_mb", "eod_review", "hourly_report", "morning", "plans")}}
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
         tmp.replace(self.path)
@@ -311,6 +314,9 @@ class Sentinel:
         while True:
             try:
                 now = datetime.now(IST_TIMEZONE)
+                if self.config["enabled"]:
+                    await self._shift_note(now)
+                    await self._morning(now)
                 if self._due(now):
                     await self._cycle(now)
                 if self.config["enabled"]:
@@ -333,6 +339,30 @@ class Sentinel:
                 self.state["activity"] = "idle"
                 await self._log({"agent": "Sentinel", "stage": "error", "kind": "error", "message": str(exc)[:300]})
                 await asyncio.sleep(60)
+
+    def shift(self, now: datetime) -> Dict[str, Any]:
+        """Which markets are trading now, and so which teams are on shift."""
+        from services.daytrading.commodity import session as mcx_session
+        mcx = mcx_session(now)
+        return {"IN": _market_open("IN", now), "US": _market_open("US", now), "MCX": mcx["open"], "mcx_close": mcx.get("close")}
+
+    async def _shift_note(self, now: datetime) -> None:
+        """Hermes announces each change of shift: who works, who rests."""
+        sh = self.shift(now)
+        key = f"{int(sh['IN'])}{int(sh['US'])}{int(sh['MCX'])}"
+        if self.state.get("shift_key") == key:
+            return
+        first = self.state.get("shift_key") is None
+        self.state["shift_key"] = key
+        if first and not any((sh["IN"], sh["US"], sh["MCX"])):
+            return
+        parts = []
+        parts.append("NSE open: committees, the stock day desks and the scalping desks are on shift." if sh["IN"] else "NSE closed: Indian committees and stock desks stand down.")
+        parts.append(f"MCX open until {sh['mcx_close']}: the MCX Energy and Metals desks trade commodities." if sh["MCX"] else "MCX closed.")
+        parts.append("US market open: the committees move to US stocks and the US day desks trade." if sh["US"] else "US market closed.")
+        if not any((sh["IN"], sh["US"], sh["MCX"])):
+            parts.append("Every market is closed, so the agents rest to save tokens until the morning session.")
+        await self._log({"agent": "Hermes (Chief Supervisor)", "stage": "sentinel", "message": "Shift change. " + " ".join(parts)})
 
     async def _cycle(self, now: datetime) -> None:
         self.state["last_cycle_at"] = now.isoformat()
@@ -441,21 +471,38 @@ class Sentinel:
         while True:
             try:
                 now = datetime.now(IST_TIMEZONE)
-                if self.config["enabled"] and self.config["auto_paper_trade"]:
-                    await self._manage_positions(now)
+                if self.config["enabled"] and self.config["auto_paper_trade"] and not (self._exit_task and not self._exit_task.done()):
+                    # swing exits run on their own so a slow quote can never hold up the day desk
+                    self._exit_task = asyncio.create_task(self._manage_positions(now))
                 if self.config["enabled"] and self.config.get("day_trading"):
                     from services.daytrading import desk as desk_mod
                     from services.daytrading.desk import get_desk
                     desk_mod.MAX_ENTRIES_PER_STOCK = int(self.config.get("day_max_entries_per_stock", 2))
                     desk_mod.INCLUDE_SMALL = bool(self.config.get("day_include_small_caps", False))
                     desk_mod.AI_GATE = bool(self.config.get("day_ai_gate", True))
+                    desk_mod.FORCE_ALL = bool(self.config.get("day_force_all_desks", False))
                     desk = get_desk()
+                    # MCX commodities desk: trades 09:00 to 23:30/23:55 IST, so the firm keeps trading after NSE closes
+                    from services.daytrading.commodity import get_commodity_desk
+                    try:
+                        await get_commodity_desk().tick(now, desk_mod.BRIEFED.get("IN") == now.date().isoformat(), self._log)
+                    except Exception as exc:  # noqa: BLE001 — the commodities desk must not stop the others
+                        logger.exception("commodities desk failed")
+                        await self._log({"agent": "MCX Energy Desk", "stage": "commodity", "kind": "error", "message": str(exc)[:200]})
                     for market in ("IN", "US"):
                         if not _market_open(market, now):
                             continue
                         cal = calendar_for(market)
                         to_close = (cal.get_next_market_close(now) - now).total_seconds() / 60
                         await desk.tick(market, now, to_close, self._log)
+                        if market == "IN":
+                            from services.daytrading.scalp import get_scalp_desk
+                            try:
+                                await get_scalp_desk().tick(now, to_close, desk_mod.BRIEFED.get("IN") == now.date().isoformat(),
+                                                            (await desk._universe("IN"))[:30], self._log)
+                            except Exception as exc:  # noqa: BLE001 — the scalping desk must not stop the day desk
+                                logger.exception("scalping desk failed")
+                                await self._log({"agent": "Scalping Desk", "stage": "scalp", "kind": "error", "message": str(exc)[:200]})
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — keep the fast loop alive
@@ -630,6 +677,252 @@ class Sentinel:
                 pass
         return rep
 
+    async def _morning(self, now: datetime) -> None:
+        """Before each session: Hermes's morning session (roll call, yesterday, brainstorm, plan), then the
+        day desk may trade. Starts up to 45 minutes before the open, or at once if the market is already open.
+        During the session: Hermes's efficiency check every 30 minutes."""
+        from packages.market_calendar.us_calendar import calendar_for
+        from services.daytrading import desk as desk_mod
+        from agents.morning import efficiency_check, run_morning
+        done = self.state.setdefault("morning", {})
+        today = now.date().isoformat()
+        any_open = False
+        for market in ("IN", "US"):
+            if done.get(market) == today:
+                desk_mod.BRIEFED[market] = today
+                if self.state.get("plans", {}).get(market, {}).get("date") == today:
+                    desk_mod.DAY_PLAN[market] = self.state["plans"][market]
+            is_open = _market_open(market, now)
+            any_open = any_open or is_open
+            if done.get(market) == today:
+                continue
+            try:
+                to_open = (calendar_for(market).get_next_market_open(now) - now).total_seconds() / 60
+            except Exception:  # noqa: BLE001
+                to_open = 9999
+            if not (is_open or 0 < to_open <= 45):
+                continue
+            self.state["activity"] = f"{'India' if market == 'IN' else 'US'} morning session"
+            try:
+                await run_morning(self, market, now)
+            except Exception as exc:  # noqa: BLE001 — never leave the desk blocked all day
+                logger.exception("morning session failed")
+                desk_mod.BRIEFED[market] = today
+                await self._log({"agent": "Hermes", "stage": "morning", "kind": "error",
+                                 "message": f"Morning session failed ({str(exc)[:160]}); desk trades on standing rules."})
+            done[market] = today
+            if desk_mod.DAY_PLAN.get(market, {}).get("date") == today:
+                self.state.setdefault("plans", {})[market] = desk_mod.DAY_PLAN[market]
+            self.state["activity"] = "idle"
+            self._save()
+        if self.config.get("day_trading") and not (self._lab_task and not self._lab_task.done()):
+            from services.daytrading import lab as L
+            for market in ("IN",):
+                rep = L.load(market)
+                if not rep or str(rep.get("run_at", ""))[:10] != today:
+                    self._lab_task = asyncio.create_task(self._run_lab(market))
+                    break
+            else:
+                from services.daytrading import scalp as SC
+                srep = SC.load_lab()
+                wrep = L.load_wf("IN")
+                if not srep or str(srep.get("run_at", ""))[:10] != today:
+                    self._lab_task = asyncio.create_task(self._run_scalp_lab())
+                elif not wrep or str(wrep.get("run_at", ""))[:10] != today:
+                    self._lab_task = asyncio.create_task(self._run_walk_forward("IN"))
+        last = self.state.get("last_efficiency_at")
+        if any_open and (not last or now - datetime.fromisoformat(last) >= timedelta(minutes=30)):
+            self.state["last_efficiency_at"] = now.isoformat()
+            try:
+                await efficiency_check(self, now, True)
+            except Exception:  # noqa: BLE001
+                logger.exception("efficiency check failed")
+
+    async def _run_lab(self, market: str) -> Dict[str, Any]:
+        """The Strategy Lab: replay every day-desk setup on ~60 sessions, switch on only the profitable ones."""
+        from services.daytrading import lab as L
+        from services.daytrading.desk import TEAM, get_desk
+        desk = get_desk()
+        self.state["lab_running"] = True
+        await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "thinking",
+                         "message": f"Testing all {len(TEAM)} day-desk setups on the last ~60 sessions of the 80 most liquid stocks, after costs…"})
+        try:
+            syms = (await desk._universe(market))[:80]
+            rep = await asyncio.to_thread(L.run, market, syms, lambda s: desk._cost(market, s))
+            L.save(rep)
+            desk._lab_cache = {}
+            on = [f"{TEAM[k]} ({v['signals']} trades, {v['win_rate_pct']}% wins, {v['expectancy_R']:+.2f}R)" for k, v in rep["setups"].items() if v["enabled"]]
+            off = [f"{TEAM[k]} ({v['signals']} trades, {v['expectancy_R'] if v['expectancy_R'] is not None else 'n/a'}R)" for k, v in rep["setups"].items() if not v["enabled"]]
+            await self._log({"agent": "Strategy Lab", "stage": "lab",
+                             "message": f"Tested {rep['stocks_tested']} stocks in {rep['seconds']:.0f}s. Switched ON: {', '.join(on) or 'none'}. "
+                                        f"Switched OFF (lost money after costs): {', '.join(off) or 'none'}."})
+            return rep
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("strategy lab failed")
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "error", "message": f"Lab run failed: {exc}"[:300]})
+            return {}
+        finally:
+            self.state["lab_running"] = False
+
+    async def _run_scalp_lab(self) -> Dict[str, Any]:
+        from services.daytrading import scalp as SC
+        from services.daytrading.desk import get_desk
+        desk = get_desk()
+        self.state["scalp_lab_running"] = True
+        await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "thinking",
+                         "message": "Testing the scalping desks on 1-minute bars (last ~7 sessions): the 30 most traded stocks and Nifty futures, after costs…"})
+        try:
+            syms = (await desk._universe("IN"))[:30]
+            rep = await asyncio.to_thread(SC.run_lab, syms, lambda s: desk._cost("IN", s))
+            SC.save_lab(rep)
+            SC.get_scalp_desk()._lab = (0.0, None)
+            parts = []
+            for u, v in rep["units"].items():
+                parts.append(f"{v['desk']}: {'ON' if v['enabled'] else 'OFF'} — {v['trades']} trades over {v['sessions']} sessions "
+                             f"({v['trades_per_day']}/day), {v['win_rate_pct']}% wins, {v['expectancy_R']}R per trade, "
+                             f"about ₹{v['rupees_per_day_avg']:,.0f} a day (worst ₹{v['rupees_worst_day']:,.0f})"
+                             if v["trades"] else f"{v['desk']}: OFF — no trades in the test")
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "message": "Scalping test done. " + " | ".join(parts)})
+            return rep
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("scalp lab failed")
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "error", "message": f"Scalping test failed: {exc}"[:300]})
+            return {}
+        finally:
+            self.state["scalp_lab_running"] = False
+
+    async def _run_walk_forward(self, market: str = "IN") -> Dict[str, Any]:
+        from services.daytrading import lab as L
+        from services.daytrading.desk import get_desk
+        desk = get_desk()
+        self.state["wf_running"] = True
+        await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "thinking",
+                         "message": "Walk-forward search: 84 versions of ORB and Gap & Go, tuned on the older sessions, checked on the newest 20 they never saw…"})
+        try:
+            syms = (await desk._universe(market))[:80]
+            rep = await asyncio.to_thread(L.walk_forward, market, syms, lambda s: desk._cost(market, s))
+            L.save_wf(rep)
+            desk._wf_cache = {}
+            parts = []
+            for fam, w in rep["winners"].items():
+                c = w.get("chosen")
+                parts.append(f"{'ORB' if fam == 'orb' else 'Gap & Go'}: {w['why']}"
+                             + (f" (older sessions {c['train']['trades']} trades {c['train']['expectancy_R']:+}R; newest {c['test']['trades']} trades "
+                                f"{(c['test']['expectancy_R'] or 0):+}R)" if c else ""))
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "message": "Walk-forward search done. " + " | ".join(parts)})
+            return rep
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("walk-forward failed")
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "error", "message": f"Walk-forward failed: {exc}"[:300]})
+            return {}
+        finally:
+            self.state["wf_running"] = False
+
+    def run_walk_forward_now(self, market: str = "IN") -> bool:
+        if self._lab_task and not self._lab_task.done():
+            return False
+        self._lab_task = asyncio.create_task(self._run_walk_forward(market))
+        return True
+
+    async def _run_commodity_lab(self) -> Dict[str, Any]:
+        from services.daytrading import lab as L
+        self.state["commodity_lab_running"] = True
+        await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "thinking",
+                         "message": "Testing every setup on MCX commodity futures (crude oil, natural gas, gold, silver, copper, zinc, aluminium), after costs…"})
+        try:
+            rep = await asyncio.to_thread(L.run_commodities)
+            L.save(rep)
+            parts = [f"{v['label']}: {'ON' if v['enabled'] else 'OFF'} ({v['signals']} trades, {v['expectancy_R']}R)" for v in rep["setups"].values()]
+            await self._log({"agent": "Strategy Lab", "stage": "lab",
+                             "message": f"Commodities test on {rep['stocks_tested']} contracts: " + "; ".join(parts)})
+            return rep
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("commodity lab failed")
+            await self._log({"agent": "Strategy Lab", "stage": "lab", "kind": "error", "message": f"Commodities test failed: {exc}"[:300]})
+            return {}
+        finally:
+            self.state["commodity_lab_running"] = False
+
+    def run_commodity_lab_now(self) -> bool:
+        if self._lab_task and not self._lab_task.done():
+            return False
+        self._lab_task = asyncio.create_task(self._run_commodity_lab())
+        return True
+
+    def run_scalp_lab_now(self) -> bool:
+        if self._lab_task and not self._lab_task.done():
+            return False
+        self._lab_task = asyncio.create_task(self._run_scalp_lab())
+        return True
+
+    def run_lab_now(self, market: str = "IN") -> bool:
+        if self._lab_task and not self._lab_task.done():
+            return False
+        self._lab_task = asyncio.create_task(self._run_lab(market))
+        return True
+
+    def run_morning_now(self, market: str) -> None:
+        self.state.setdefault("morning", {}).pop(market, None)
+        self._wake.set()
+
+    def company(self) -> Dict[str, Any]:
+        from agents.org import company_map
+        now = datetime.now(IST_TIMEZONE)
+        over: Dict[str, tuple] = {}
+        try:
+            from services.daytrading.desk import TEAM, get_desk
+            rep = get_desk().lab("IN")
+            for k, team in TEAM.items():
+                st = ((rep or {}).get("setups") or {}).get(k)
+                if not self.config.get("day_trading"):
+                    over[team] = ("stopped", "day trading is switched off")
+                elif self.config.get("day_force_all_desks"):
+                    continue
+                elif not rep:
+                    over[team] = ("standby", "waiting for the Strategy Lab's first test")
+                elif k == "research":
+                    continue
+                elif k in ("orb_wf", "gap_wf"):
+                    if not get_desk().wf_params("IN", k):
+                        w = ((get_desk().wf("IN") or {}).get("winners") or {}).get("orb" if k == "orb_wf" else "gap_go")
+                        over[team] = ("stopped", w["why"]) if w else ("standby", "waiting for the walk-forward search")
+                elif not (st or {}).get("enabled"):
+                    over[team] = ("stopped", f"switched off by the lab: {st.get('signals', 0)} signals, "
+                                             f"{st.get('expectancy_R')}R per trade after costs" if st else "not tested")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from services.daytrading import scalp as SC
+            srep = SC.load_lab()
+            for u, name in SC.UNITS.items():
+                st = ((srep or {}).get("units") or {}).get(u)
+                if self.config.get("day_force_all_desks"):
+                    continue
+                if not srep:
+                    over[name] = ("standby", "waiting for its first 1-minute test")
+                elif not (st or {}).get("enabled"):
+                    over[name] = ("stopped", f"switched off by the lab: {st.get('trades', 0)} trades, {st.get('expectancy_R')}R per trade after costs"
+                                  if st else "not tested")
+        except Exception:  # noqa: BLE001
+            pass
+        if self.state.get("lab_running") or self.state.get("scalp_lab_running") or self.state.get("wf_running"):
+            over["Strategy Lab"] = ("working", "testing every setup on 60 sessions")
+        sh = self.shift(now)
+        for name in ("MCX Energy Desk", "MCX Metals Desk"):
+            if not sh["MCX"]:
+                over[name] = ("standby", "MCX closed: off shift")
+            elif not self.config.get("day_force_all_desks"):
+                over[name] = ("stopped", "off: every commodity setup lost money in the 6-month test")
+            else:
+                over[name] = ("working", f"on shift: scanning MCX contracts every 5 minutes until {sh['mcx_close']}")
+        if not sh["IN"]:
+            for name in ("ORB Desk", "VWAP Pullback Desk", "Mean Reversion Desk", "Gap & Go Desk", "Breakout Desk",
+                         "ORB+ Desk (tuned)", "Gap & Go+ Desk (tuned)", "Research Desk", "Scalping Desk", "Nifty Futures Scalping Desk"):
+                if name not in over or over[name][0] != "stopped":
+                    over[name] = ("standby", "NSE closed: off shift" + (" (US desks trade under the same teams)" if sh["US"] else ""))
+        return company_map(self.state["log"], now, any(_market_open(m, now) for m in ("IN", "US")) or sh["MCX"],
+                           bool(self.config.get("enabled")), over)
+
     async def _eod_review(self, now: datetime) -> None:
         """Hermes reports to the owner every hour of each session and once after each close."""
         from packages.market_calendar.us_calendar import calendar_for
@@ -678,7 +971,8 @@ class Sentinel:
             market = "IN" if wd == 5 else "US" if wd == 6 else None
         if not market:
             return
-        done = self.state.setdefault("weekend_mb", {})
+        done = self.state.get("weekend_mb") or {}
+        self.state["weekend_mb"] = done
         if done.get(market) == now.date().isoformat():
             return
         done[market] = now.date().isoformat()
@@ -712,7 +1006,7 @@ class Sentinel:
         from agents import scanner
         from services.paper_trading.registry import get_account
         reviewed = self.state.setdefault("reviewed", {})
-        cutoff = now - timedelta(hours=24)
+        cutoff = now - timedelta(hours=6)  # a stock can come back to the committee after 6 hours
         for k in [k for k, t in reviewed.items() if datetime.fromisoformat(t) < cutoff]:
             reviewed.pop(k, None)
         out = []
@@ -733,7 +1027,13 @@ class Sentinel:
                 held = set(get_account(PAPER_USERS[market]).positions)
             except RuntimeError:  # locked account file — the exit manager reports it
                 held = set()
-            picks = scanner.pick(res, int(self.config.get("scan_per_bucket", 1)), held | set(reviewed))
+            n = int(self.config.get("scan_per_bucket", 1))
+            picks = scanner.pick(res, n, held | set(reviewed))
+            if len(picks) < n:  # never leave the committees idle: re-check the longest-ago reviewed names
+                again = [r for r in res["rows"] if r["above_sma50"] and r["symbol"] not in held
+                         and r["symbol"] in reviewed and r not in picks]
+                again.sort(key=lambda r: reviewed.get(r["symbol"], ""))
+                picks += again[: max(0, 3 * n - len(picks))]
             f = res["funnel"]
             names = "; ".join(f"{p['symbol'].replace('.US', '')} ({p['bucket']}-cap, score {p.get('score')}, "
                               f"12-1m {p['mom_12_1'] * 100:+.0f}%)" for p in picks) or "none"

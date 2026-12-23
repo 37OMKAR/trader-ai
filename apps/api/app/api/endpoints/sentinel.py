@@ -39,6 +39,7 @@ class SentinelConfig(BaseModel):
     daily_multibagger: Optional[bool] = None
     offhours_research: Optional[bool] = None
     offhours_interval_minutes: Optional[int] = None
+    day_force_all_desks: Optional[bool] = None
 
 
 @router.get("/status")
@@ -352,3 +353,111 @@ async def transcript_file(path: str = Query(...)):
         raise HTTPException(404, "not found")
     return PlainTextResponse(f.read_text(encoding="utf-8"), media_type="text/markdown",
                              headers={"Content-Disposition": f'attachment; filename="{parts[-1]}"'})
+
+
+@router.get("/company")
+async def company():
+    """The company map: every agent, its department, live status (working / standby / stopped) and recent hand-offs."""
+    return sentinel.company()
+
+
+@router.post("/morning", dependencies=[Depends(require_api_key)])
+async def morning_now(market: str = Query("IN")):
+    """Run Hermes's morning session again now (roll call, yesterday, brainstorm, plan)."""
+    m = market.upper()
+    if m not in ("IN", "US"):
+        raise HTTPException(400, "market must be IN or US")
+    sentinel.run_morning_now(m)
+    return {"started": True, "market": m}
+
+
+@router.get("/daytrading/diagnose")
+async def daytrading_diagnose(market: str = Query("IN")):
+    """Runs the day desk's entry rules on the current bars and shows why each signal would or wouldn't trade."""
+    from services.daytrading.desk import get_desk
+    return await get_desk().diagnose(market.upper())
+
+
+@router.get("/daytrading/lab")
+async def daytrading_lab(market: str = Query("IN"), stocks: bool = False):
+    """The Strategy Lab's latest test of every day-desk setup (and which desks it switched on)."""
+    from services.daytrading import lab as L
+    rep = L.load(market.upper()) or {}
+    if not stocks:
+        rep = {k: v for k, v in rep.items() if k != "stocks"}
+    return {"running": bool(sentinel.state.get("lab_running")), **rep}
+
+
+@router.post("/daytrading/lab", dependencies=[Depends(require_api_key)])
+async def daytrading_lab_run(market: str = Query("IN")):
+    """Run the Strategy Lab again now."""
+    return {"started": sentinel.run_lab_now(market.upper())}
+
+
+@router.get("/scalping")
+async def scalping():
+    """The scalping desks: their own book, units, trades and latest 1-minute test."""
+    from services.daytrading.scalp import get_scalp_desk, load_lab
+    lab = load_lab() or {}
+    return {"running_test": bool(sentinel.state.get("scalp_lab_running")), **get_scalp_desk().status(),
+            "lab": {k: v for k, v in lab.items() if k != "symbols"}}
+
+
+@router.post("/scalping/lab", dependencies=[Depends(require_api_key)])
+async def scalping_lab_run():
+    """Run the scalping desks' 1-minute test again now."""
+    return {"started": sentinel.run_scalp_lab_now()}
+
+
+@router.get("/daytrading/walkforward")
+async def walkforward(market: str = Query("IN")):
+    from services.daytrading import lab as L
+    return {"running": bool(sentinel.state.get("wf_running")), **(L.load_wf(market.upper()) or {})}
+
+
+@router.post("/daytrading/walkforward", dependencies=[Depends(require_api_key)])
+async def walkforward_run(market: str = Query("IN")):
+    return {"started": sentinel.run_walk_forward_now(market.upper())}
+
+
+@router.get("/upstox")
+async def upstox_status(test: bool = False):
+    """Is Upstox connected? With test=true, prices RELIANCE, the Nifty 50 and crude oil futures live."""
+    from packages.market_data import upstox
+    out = upstox.status()
+    if test and upstox.configured():
+        try:
+            out["test"] = await upstox.ltp(["RELIANCE", "^NSEI", "MCX:CRUDEOIL", "MCX:GOLDM"])
+        except Exception as exc:  # noqa: BLE001
+            out["test_error"] = str(exc)[:300]
+    return out
+
+
+@router.get("/commodities/lab")
+async def commodities_lab():
+    from services.daytrading import lab as L
+    rep = L.load("MCX") or {}
+    return {"running": bool(sentinel.state.get("commodity_lab_running")), **{k: v for k, v in rep.items() if k != "stocks"}}
+
+
+@router.post("/commodities/lab", dependencies=[Depends(require_api_key)])
+async def commodities_lab_run():
+    from packages.market_data import upstox
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token in Settings → Connections first: MCX data comes from Upstox.")
+    return {"started": sentinel.run_commodity_lab_now()}
+
+
+@router.get("/commodities/desk")
+async def commodities_desk() -> dict:
+    """The MCX commodities desk: paper book, open trades, P&L per team, session."""
+    from services.daytrading.commodity import get_commodity_desk
+    return get_commodity_desk().status()
+
+
+@router.get("/shift")
+async def shift() -> dict:
+    """Which markets are open now, and so which teams are on shift."""
+    from datetime import datetime
+    from packages.market_calendar.calendar import IST_TIMEZONE
+    return sentinel.shift(datetime.now(IST_TIMEZONE))

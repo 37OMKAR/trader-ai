@@ -50,12 +50,13 @@ def _replay(sym: str, side: str, market: str) -> Dict[str, Any]:
     results: List[float] = []
     outcomes = {"TARGET": 0, "STOP": 0, "SQUARE_OFF": 0}
     prev_close = None
+    warm = None
     for day in days:
         g = df[df.index.date == day]
         o, h, l, c, v = (g[k].to_numpy(float) for k in ("Open", "High", "Low", "Close", "Volume"))
         if prev_close is not None and len(c) > 30:
-            for i in range(22, len(c) - 4):  # leave the last bars: the desk does not enter near the close
-                s = D.signal(o[:i + 1], h[:i + 1], l[:i + 1], c[:i + 1], v[:i + 1], prev_close)
+            for i in range(D.MIN_TODAY_BARS - 1, len(c) - 4):  # the desk does not enter near the close
+                s = D.signal(o[:i + 1], h[:i + 1], l[:i + 1], c[:i + 1], v[:i + 1], prev_close, warm)
                 if s["side"] != side:
                     continue
                 entry = c[i]
@@ -75,6 +76,8 @@ def _replay(sym: str, side: str, market: str) -> Dict[str, Any]:
                 outcomes[why] += 1
                 break  # first signal of the day only
         prev_close = c[-1] if len(c) else prev_close
+        if len(c):
+            warm = {"c": c, "h": h, "l": l, "v": v}
     n = len(results)
     if not n:
         return {"available": True, "sessions": len(days), "signals": 0, "note": "the rule never fired on this stock"}

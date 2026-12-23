@@ -93,16 +93,99 @@ function Book({ market, d }: { market: Market; d: any }) {
   );
 }
 
+function Desks({ d }: { d: any }) {
+  const lab = useLoad(() => api.dayLab("IN"), [], 30000);
+  const L = lab.data as any;
+  const teams = Object.entries(d?.teams || {}) as [string, any][];
+  if (!teams.length) return null;
+  return (
+    <Panel title="Trading desks (India)" aside={L?.running ? "Strategy Lab is testing now…" : L?.run_at ? `Strategy Lab tested ${L.stocks_tested} stocks, ${when(L.run_at)}` : "Strategy Lab has not run yet"}>
+      <p className="mb-3 text-sm text-muted">Each desk is its own unit with its own setup, its own 3 slots and its own daily cap, and scans every bar at the same time as the others. A desk trades only if the Strategy Lab found its setup made money after costs over the last ~60 sessions.</p>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="text-left text-xs text-muted"><tr>
+            <th className="py-1.5 pr-3">Desk</th><th className="pr-3">Status</th><th className="pr-3 text-right">Lab trades</th>
+            <th className="pr-3 text-right">Lab win %</th><th className="pr-3 text-right">Lab R / trade</th>
+            <th className="pr-3 text-right">Open</th><th className="pr-3 text-right">Today</th><th className="text-right">Since start</th></tr></thead>
+          <tbody>
+            {teams.map(([k, t]) => (
+              <tr key={k} className="border-t border-rule">
+                <td className="py-2 pr-3"><div className="font-semibold">{t.team}</div><div className="text-xs text-muted">{t.lab?.label}</div></td>
+                <td className="pr-3">{t.enabled ? <Tag t="gain">Trading</Tag> : <Tag t="loss">Off</Tag>}<div className="mt-0.5 text-xs text-muted">{t.lab?.why || "not tested yet"}</div></td>
+                <td className="pr-3 text-right">{t.lab?.signals ?? "—"}</td>
+                <td className="pr-3 text-right">{t.lab?.win_rate_pct ?? "—"}</td>
+                <td className={`pr-3 text-right font-semibold ${tone(t.lab?.expectancy_R)}`}>{t.lab?.expectancy_R != null ? (t.lab.expectancy_R > 0 ? "+" : "") + t.lab.expectancy_R.toFixed(2) : "—"}</td>
+                <td className="pr-3 text-right">{t.open}</td>
+                <td className={`pr-3 text-right ${tone(t.today_pnl)}`}>{t.today_trades} · {money(t.today_pnl, "₹", 0)}</td>
+                <td className={`text-right ${tone(t.pnl)}`}>{t.trades} · {money(t.pnl, "₹", 0)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  );
+}
+
+function Scalping() {
+  const q = useLoad(() => api.scalping(), [], 15000);
+  const x = q.data as any;
+  if (!x) return null;
+  const units = Object.entries(x.units || {}) as [string, any][];
+  return (
+    <Panel title="Scalping desks (own ₹10 lakh book)" aside={x.running_test ? "1-minute test running…" : x.lab_run_at ? `tested ${when(x.lab_run_at)}` : "not tested yet"}>
+      <p className="mb-3 text-sm text-muted">A separate unit. Trades with the intraday trend on 1-minute bars: a pullback to the 9-EMA, then a break of that bar. Stop about 0.12% or 1 ATR, target 1.5× the stop, out within 15 minutes. It trades only if its 1-minute test (last ~7 sessions) made money after costs. Risk per scalp: ₹2,500 including fees.</p>
+      <div className="mb-3 flex flex-wrap gap-6 text-sm">
+        <span>Equity <b>{money(x.equity, "₹", 0)}</b></span>
+        <span>Since start <b className={tone(x.total_realized)}>{money(x.total_realized, "₹", 0)}</b></span>
+        <span>Today <b className={tone(x.today?.realized)}>{money(x.today?.realized ?? 0, "₹", 0)}</b> · {x.today?.trades ?? 0} trades · fees {money(x.today?.fees ?? 0, "₹", 0)}</span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="text-left text-xs text-muted"><tr>
+            <th className="py-1.5 pr-3">Desk</th><th className="pr-3">Status</th><th className="pr-3 text-right">Test trades / day</th>
+            <th className="pr-3 text-right">Test win %</th><th className="pr-3 text-right">R / trade</th><th className="pr-3 text-right">Test ₹ / day (avg · worst)</th>
+            <th className="pr-3 text-right">Open</th><th className="text-right">Today</th></tr></thead>
+          <tbody>
+            {units.map(([k, u]) => (
+              <tr key={k} className="border-t border-rule">
+                <td className="py-2 pr-3 font-semibold">{u.desk}</td>
+                <td className="pr-3">{u.enabled ? <Tag t="gain">Trading</Tag> : <Tag t="loss">Off</Tag>}<div className="mt-0.5 text-xs text-muted">{u.lab?.why || "not tested yet"}</div></td>
+                <td className="pr-3 text-right">{u.lab ? `${u.lab.trades} · ${u.lab.trades_per_day}` : "—"}</td>
+                <td className="pr-3 text-right">{u.lab?.win_rate_pct ?? "—"}</td>
+                <td className={`pr-3 text-right font-semibold ${tone(u.lab?.expectancy_R)}`}>{u.lab?.expectancy_R ?? "—"}</td>
+                <td className="pr-3 text-right">{u.lab?.rupees_per_day_avg != null ? `${money(u.lab.rupees_per_day_avg, "₹", 0)} · ${money(u.lab.rupees_worst_day, "₹", 0)}` : "—"}</td>
+                <td className="pr-3 text-right">{u.open.length}</td>
+                <td className={`text-right ${tone(u.today_pnl)}`}>{u.today_trades} · {money(u.today_pnl, "₹", 0)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {x.recent_trades?.length > 0 && (
+        <ul className="mt-3 space-y-1 text-xs">
+          {x.recent_trades.slice(0, 8).map((t: any) => (
+            <li key={t.trade_id}>{when(t.entry_time).slice(11, 16)} {t.side} {t.symbol} x{t.quantity} at {t.entry_price}
+              {t.exit_price != null ? <> → {t.exit_price} ({t.exit_reason}) <b className={tone(t.pnl)}>{money(t.pnl, "₹", 0)}</b></> : " · open"}</li>
+          ))}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
 export default function DayTradingView() {
   const r = useLoad(() => api.dayDesk(), [], 10000);
   const x = r.data as any;
   return (
     <div className="space-y-6">
       <PageHeader title="Day trading"
-        lead="A rule-based intraday desk on its own paper book (₹10 lakh India, $100k US). Every 5 minutes it reads live bars for the 100 most traded large and mid caps and goes long above VWAP on a fresh 30-minute high on 1.3× volume (or short on the mirror image). It risks 0.5% of capital per trade with a 1.5×ATR stop and a 2R target, moves the stop to entry at +1R, stops for the day after a 2% loss, and is flat 15 minutes before the close. It runs inside the autopilot: nothing to start here." />
+        lead="Five intraday desks share one paper book (₹10 lakh India, $100k US): opening-range breakout, VWAP pullback, mean reversion, gap and go, and the 30-minute breakout. Every 5 minutes each desk reads live bars for the most traded stocks and looks for its own setup. Each trade risks 0.5% of capital including fees, the stop moves to entry plus fees at +1R, all desks stop for the day after a 2% loss, and everything is flat 15 minutes before the close. It runs inside the autopilot: nothing to start here." />
       <ErrorNote error={r.error} onRetry={r.reload} />
       {!x ? <Loading /> : (
         <>
+          <Desks d={x.IN} />
+          <Scalping />
           <Book market="IN" d={x.IN} />
           <Book market="US" d={x.US} />
           <p className="hint">Most intraday systems lose money after costs. This book shows exactly how this one does, trade by trade, fees included (0.05% a side in India, 0.01% in the US).</p>

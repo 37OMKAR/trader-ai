@@ -19,10 +19,11 @@ async def get_option_chain(
     symbol: str,
     num_strikes: int = Query(15, ge=5, le=41, description="Number of strikes around ATM"),
     strikes: int = Query(None, ge=5, le=41, description="Alias of num_strikes (web client)"),
+    expiry: str = Query(None, description="YYYY-MM-DD; default the nearest expiry"),
 ):
     """Live NSE option chain: real OI, OI change, volume and IV; Greeks computed from NSE IV.
     Returns HTTP 503 if NSE cannot be reached (no synthetic chain is ever served)."""
-    return await fetch_live_option_chain(symbol, num_strikes=strikes or num_strikes)
+    return await fetch_live_option_chain(symbol, num_strikes=strikes or num_strikes, expiry=expiry)
 
 
 @router.get("/fno-universe")

@@ -280,7 +280,9 @@ class LLMClient:
                     # The reasoning ate the whole budget (finish_reason=length, empty content).
                     # Retry 1: double the room and ask for short thinking.
                     bigger = min(max_tokens * 2, 16384)
-                    nudge = msgs[:-1] + [{"role": "user", "content": msgs[-1]["content"] + BRIEF_NUDGE}]
+                    last = msgs[-1]["content"]
+                    nudged = (last + [{"type": "text", "text": BRIEF_NUDGE}]) if isinstance(last, list) else last + BRIEF_NUDGE
+                    nudge = msgs[:-1] + [{"role": "user", "content": nudged}]
                     logger.info("%s: empty reply from %s, retrying with max_tokens=%s and a brevity nudge",
                                 agent, p.name, bigger)
                     _budget_check()

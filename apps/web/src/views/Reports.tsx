@@ -5,7 +5,7 @@ import { api, Market } from "@/lib/api";
 import { when } from "@/lib/market";
 import { Empty, ErrorNote, Loading, PageHeader, Panel, Tag, useLoad } from "@/components/ui";
 
-const KIND: Record<string, string> = { hourly: "Hourly report", close: "End-of-day report", now: "Report on request" };
+const KIND: Record<string, string> = { morning: "Morning session", hourly: "Hourly report", close: "End-of-day report", now: "Report on request" };
 
 function Scorecards({ sc, cur }: { sc: any; cur: string }) {
   if (!sc) return null;

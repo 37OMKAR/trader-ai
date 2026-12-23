@@ -41,7 +41,9 @@ function Connections({ onSaved }: { onSaved: () => void }) {
                   <div className="md:col-span-3 text-sm">
                     {r.error ? <ErrorNote error={r.error} /> : r.test ? (
                       r.test.working
-                        ? <span className="text-gain">Saved. Test search worked through {r.test.provider}: “{r.test.results[0]?.title}”.</span>
+                        ? (r.test.prices
+                            ? <span className="text-gain">Saved. Live prices: {Object.entries(r.test.prices as Record<string, any>).map(([k, v]) => `${k.replace("MCX:", "")} ${Number(v.last_price).toLocaleString("en-IN")}`).join(" · ")}</span>
+                            : <span className="text-gain">Saved. Test search worked through {r.test.provider}: “{r.test.results?.[0]?.title}”.</span>)
                         : <span className="text-loss">Saved, but the test search failed{r.test.error ? `: ${r.test.error}` : ""}.</span>
                     ) : <span className="text-gain">Saved.</span>}
                   </div>

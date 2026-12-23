@@ -24,6 +24,7 @@ KEYS = {
     "LONGCAT_API_KEY_2": "Second LongCat account (backup brain when the first hits a rate limit or error)",
     "DECODO_API_KEY": "Decodo web search (Google results for Hermes, research and the committee)",
     "TAVILY_API_KEY": "Tavily web search (backup)",
+    "UPSTOX_ANALYTICS_TOKEN": "Upstox Analytics Token (1-year, read-only): real-time NSE/MCX prices, 1-minute bars, history since 2022",
     "TELEGRAM_BOT_TOKEN": "Telegram bot token (trade alerts, end-of-day review)",
     "TELEGRAM_CHAT_ID": "Telegram chat id",
     "LONGCAT_DAILY_TOKEN_LIMIT": "LongCat tokens allowed per day (agents pause at this cap; the day-trading desk keeps running)",
@@ -78,4 +79,11 @@ async def save_key(req: KeyUpdate, request: Request):
         res = await web_research.web_search("NIFTY 50 today", 3, news=True)
         out["test"] = {"working": bool(res), "provider": web_research.provider_name(), "results": res[:3],
                        "error": None if res else web_research.LAST_ERROR.get("decodo")}
+    if req.name == "UPSTOX_ANALYTICS_TOKEN" and value:  # prove the token works the moment it is saved
+        from packages.market_data import upstox
+        try:
+            q = await upstox.ltp(["RELIANCE", "^NSEI", "MCX:CRUDEOIL"])
+            out["test"] = {"working": bool(q), "prices": q, "error": None if q else upstox.LAST_ERROR["error"]}
+        except Exception as exc:  # noqa: BLE001
+            out["test"] = {"working": False, "error": str(exc)[:300]}
     return out
